@@ -37,10 +37,88 @@ function harness(flag = "on") {
     fire("message_end", { message: { role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "stop" } });
     fire("agent_settled", { aborted: false });
   };
-  return { entries, notices, start, work, fire, ctx, thinking: (value: string) => { thinking = value; }, command: (args: string) => command!(args, ctx) };
+  let serial = 0;
+  const call = (nested = false) => {
+    const event = { toolCallId: String(++serial), toolName: "read", args: { path: "a" }, parentToolCallId: nested ? "parent" : undefined };
+    const gate = fire("tool_call", event);
+    fire("tool_execution_start", event);
+    fire("tool_execution_end", { ...event, isError: !!gate?.block, durationMs: gate?.block ? undefined : 1 });
+    return gate;
+  };
+  const assistant = (text = "") => fire("message_end", { message: { role: "assistant", content: [...(text ? [{ type: "text", text }] : [{ type: "thinking" }]), { type: "toolCall" }] } });
+  const original = [{ role: "system", content: "system" }, { role: "toolResult", toolCallId: "1", content: [{ type: "text", text: "actual result" }] }];
+  const context = (messages = original) => fire("context_with_system", { messages });
+  return { entries, notices, start, work, fire, ctx, call, assistant, context, original, thinking: (value: string) => { thinking = value; }, command: (args: string) => command!(args, ctx) };
 }
 
-test("score is persisted once per settled user run and feedback reaches only the next start", () => {
+test("live progress reminds at ten calls, gates after twenty, and preserves the original context", t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 0 });
+  const h = harness();
+  h.start();
+  h.assistant("goal");
+  for (let i = 0; i < 9; i++) assert.equal(h.call(), undefined);
+  t.mock.timers.tick(300_000);
+  assert.equal(h.context(), undefined);
+  assert.equal(h.call(), undefined);
+  const first = h.context();
+  assert.equal(first.messages[0], h.original[0]);
+  assert.equal(first.messages[1].toolCallId, "1");
+  assert.match(first.messages[1].content[1].text, /Behavior score progress reminder.*10 tool calls and 300s/);
+  assert.equal(h.original[1].content!.length, 1);
+  assert.equal(h.context().messages[1].content.length, 2);
+  h.assistant();
+  for (let i = 0; i < 10; i++) assert.equal(h.call(), undefined);
+  assert.match(h.call().reason, /TOOL NOT EXECUTED.*20 tool calls/);
+  h.assistant();
+  for (let i = 0; i < 20; i++) assert.equal(h.call(), undefined);
+  assert.match(h.call().reason, /TOOL NOT EXECUTED.*40 tool calls/);
+  h.assistant("Progress: confirmed the source.");
+  assert.equal(h.context(), undefined);
+  h.fire("agent_settled", { aborted: false });
+  const report = h.entries.at(-1)!.data as Report;
+  assert.equal(report.metrics.executed, 40);
+  assert.equal(report.metrics.notExecuted, 2);
+  assert.equal(h.context(), undefined);
+});
+
+test("large fresh batches and nested calls preserve prior reminder semantics", () => {
+  const h = harness();
+  h.start();
+  h.assistant("goal");
+  for (let i = 0; i < 25; i++) assert.equal(h.call(true), undefined);
+  assert.equal(h.context(), undefined);
+  for (let i = 0; i < 22; i++) assert.equal(h.call(), undefined);
+  assert.equal(h.context([...h.original, { role: "user", content: "new request" }]), undefined);
+  assert.ok(h.context());
+  h.assistant();
+  assert.match(h.call().reason, /TOOL NOT EXECUTED.*22 tool calls/);
+  h.fire("message_end", { message: { role: "user", content: "steer" } });
+  assert.equal(h.context(), undefined);
+  assert.equal(h.call(), undefined);
+  h.fire("session_tree");
+  assert.equal(h.context(), undefined);
+  assert.equal(h.call(), undefined);
+});
+
+test("score off disables live reminders and gates, leaving scoring active; extension runs stay unmodified", async () => {
+  const h = harness();
+  await h.command("off");
+  h.start();
+  for (let i = 0; i < 25; i++) assert.equal(h.call(), undefined);
+  assert.equal(h.context(), undefined);
+  h.fire("agent_settled", { aborted: false });
+  assert.equal((h.entries.at(-1)!.data as Report).metrics.executed, 25);
+  await h.command("on");
+  h.start("extension");
+  for (let i = 0; i < 25; i++) assert.equal(h.call(), undefined);
+  assert.equal(h.context(), undefined);
+  h.fire("agent_settled", { aborted: false });
+  h.start();
+  for (let i = 0; i < 10; i++) h.call();
+  assert.ok(h.context());
+});
+
+test("score is persisted once per settled user run and feedback is injected into the next start", () => {
   const h = harness();
   assert.deepEqual(h.start(), { other: "keep" });
   h.work();

@@ -1,12 +1,29 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Observer } from "./observer.ts";
-import { formatFeedback, formatReport, sameIdentity, REPORT_ENTRY, SETTING_ENTRY, SECTION, WINDOW, type Identity, type Report } from "./score.ts";
+import { formatFeedback, formatReport, sameIdentity, PROGRESS_AFTER, REPORT_ENTRY, SETTING_ENTRY, SECTION, WINDOW, type Identity, type Report } from "./score.ts";
+
+const GATE_AFTER = 20;
+const REMINDER = "Behavior score progress reminder (extension-generated, not a new user request)";
 
 export default function (pi: ExtensionAPI) {
-  pi.registerFlag("behavior-score", { type: "string", default: "on", description: "Behavior score feedback: on or off (observation stays enabled)" });
+  pi.registerFlag("behavior-score", { type: "string", default: "on", description: "Behavior score history and live progress feedback: on or off (observation stays enabled)" });
   let observer: Observer | undefined;
   let extensionInput = false;
   let errored = false;
+  let liveFeedback = false;
+  let calls = 0;
+  let lastUpdate = Date.now();
+  let nextGate = GATE_AFTER;
+  let reminded = false;
+  let blockedBatch = false;
+
+  function resetProgress() {
+    calls = 0;
+    lastUpdate = Date.now();
+    nextGate = GATE_AFTER;
+    reminded = false;
+    blockedBatch = false;
+  }
 
   function identity(ctx: ExtensionContext): Identity {
     return { provider: ctx.model?.provider ?? "unknown", model: ctx.model?.id ?? "unknown", thinking: pi.getThinkingLevel() };
@@ -41,13 +58,58 @@ export default function (pi: ExtensionAPI) {
     if (observer) return;
     errored = false;
     observer = new Observer(identity(ctx), ctx.cwd, new Set(pi.getAllTools().filter(t => t.sourceInfo.source === "builtin" && t.sourceInfo.path === `builtin:${t.name}`).map(t => t.name)));
-    if (feedbackEnabled(ctx)) {
+    resetProgress();
+    liveFeedback = feedbackEnabled(ctx);
+    if (liveFeedback) {
       const feedback = formatFeedback(history(ctx));
       if (feedback) event.systemPromptOptions.sections[SECTION] = feedback;
     }
   });
   pi.on("message_end", ({ message }) => {
     if (message.role === "assistant") observer?.assistant(message);
+    if (!liveFeedback) return;
+    if (message.role === "user") resetProgress();
+    if (message.role !== "assistant") return;
+    blockedBatch = false;
+    // Thinking, tool logs and extension messages are not visible progress.
+    if (message.content.some(block => block.type === "text" && block.text.trim())) resetProgress();
+  });
+
+  pi.on("tool_call", event => {
+    if (!liveFeedback || event.parentToolCallId) return;
+    // Do not interrupt a fresh parallel batch before the model has seen a reminder.
+    if (blockedBatch || (reminded && calls >= nextGate)) {
+      if (!blockedBatch) {
+        blockedBatch = true;
+        nextGate = calls + GATE_AFTER;
+      }
+      return { block: true, reason: `${REMINDER}: TOOL NOT EXECUTED; no changes or other effects from this call. ${calls} tool calls without visible progress after a reminder. Give a short update in the user's language: confirmed findings, next step. Retry only the unexecuted calls, then continue authorized work without asking for approval.` };
+    }
+    calls++;
+  });
+
+  pi.on("context_with_system", event => {
+    if (!liveFeedback || calls < PROGRESS_AFTER) return;
+    // Change only this request; do not persist synthetic user messages or tool results.
+    let index = event.messages.length - 1;
+    while (index >= 0 && event.messages[index].role !== "toolResult") {
+      const { role } = event.messages[index--];
+      if (role === "user" || role === "assistant") return;
+    }
+    if (index < 0) return;
+    const message = event.messages[index];
+    if (message.role !== "toolResult") return;
+    const messages = [...event.messages];
+    const seconds = Math.floor((Date.now() - lastUpdate) / 1000);
+    messages[index] = {
+      ...message,
+      content: [...message.content, {
+        type: "text",
+        text: `\n\n[${REMINDER}] ${calls} tool calls and ${seconds}s since the last visible progress (or task start). Give a brief factual update in the user's language now: confirmed findings, problems if any, and next step. Then continue authorized work. Do not ask for re-approval or stop solely for this reminder.`,
+      }],
+    };
+    reminded = true;
+    return { messages };
   });
   pi.on("tool_execution_start", event => observer?.toolStart(event));
   pi.on("tool_execution_end", event => observer?.toolEnd(event));
@@ -58,11 +120,15 @@ export default function (pi: ExtensionAPI) {
     pi.appendEntry(REPORT_ENTRY, observer.finish(event.aborted, errored));
     observer = undefined;
     extensionInput = false;
+    liveFeedback = false;
+    resetProgress();
   });
   function resetObservation() {
     observer = undefined;
     extensionInput = false;
     errored = false;
+    liveFeedback = false;
+    resetProgress();
   }
   pi.on("session_start", resetObservation);
   pi.on("session_tree", resetObservation);
@@ -77,7 +143,7 @@ export default function (pi: ExtensionAPI) {
           return;
         }
         pi.appendEntry(SETTING_ENTRY, command === "on");
-        ctx.ui.notify(command === "on" ? "评分反馈已开启（下次用户消息生效）" : "评分反馈已关闭，继续记录评分。", "info");
+        ctx.ui.notify(command === "on" ? "评分反馈与实时进度提醒已开启（下次用户消息生效）" : "评分反馈与实时进度提醒、进度拦截已关闭，继续记录评分。", "info");
         return;
       }
       if (command) {
