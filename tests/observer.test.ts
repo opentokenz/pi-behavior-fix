@@ -8,10 +8,10 @@ function harness() {
   const o = new Observer(model, "/repo", new Set(["read", "edit", "write", "bash"]));
   let serial = 0;
   const assistant = (text: string, continuing = true, stopReason = continuing ? "toolUse" : "stop") => o.assistant({ role: "assistant", content: [...(text ? [{ type: "text", text }] : [{ type: "thinking", text: "private" }]), ...(continuing ? [{ type: "toolCall" }] : [])], stopReason, usage: { totalTokens: 5, output: 2 } });
-  const tool = (name: string, args: unknown, ok = true, executed = true, parentToolCallId?: string) => {
+  const tool = (name: string, args: unknown, ok = true, executed = true, parentToolCallId?: string, result?: unknown) => {
     const event = { toolCallId: String(++serial), toolName: name, parentToolCallId };
     o.toolStart({ ...event, args });
-    o.toolEnd({ ...event, isError: !ok, durationMs: executed ? 1 : undefined });
+    o.toolEnd({ ...event, isError: !ok, durationMs: executed ? 1 : undefined, result });
   };
   return { o, assistant, tool, finish: (aborted = false) => o.finish(aborted) };
 }
@@ -36,12 +36,12 @@ test("read before edit is scored in the same run and paths are normalized", () =
   assert.deepEqual(h.finish().checks.inspect, { passed: 1, total: 1 });
 });
 
-test("failed, blocked and nested reads do not supply read evidence", () => {
+test("failed and blocked reads (including nested) do not supply read evidence", () => {
   const h = harness();
   h.assistant("goal");
   h.tool("read", { path: "a" }, false);
   h.tool("read", { path: "a" }, false, false);
-  h.tool("read", { path: "a" }, true, true, "parent");
+  h.tool("read", { path: "a" }, false, false, "parent");
   h.tool("edit", { path: "a" });
   const r = h.finish();
   assert.deepEqual(r.checks.editRead, { passed: 0, total: 1 });
@@ -50,16 +50,17 @@ test("failed, blocked and nested reads do not supply read evidence", () => {
   assert.equal(r.metrics.notExecuted, 1);
 });
 
-test("same failed edit must be reread before retry, and scores only actual retry opportunities", () => {
+test("failed edit must be reread before retry even when oldText changes", () => {
   const h = harness();
   const args = { path: "a", oldText: "a", newText: "b" };
   h.assistant("goal");
   h.tool("read", { path: "a" });
   h.tool("edit", args, false);
   assert.equal(h.finish().checks.retry, undefined);
-  h.tool("edit", args, false);
+  h.tool("edit", { ...args, oldText: "changed" }, false, false);
+  h.tool("edit", { ...args, oldText: "changed" }, false);
   h.tool("read", { path: "a" });
-  h.tool("edit", args);
+  h.tool("edit", { ...args, oldText: "again" });
   assert.deepEqual(h.finish().checks.retry, { passed: 1, total: 2 });
 });
 
@@ -108,14 +109,17 @@ test("last verification per command wins, stale validation is cleared by observe
   assert.deepEqual(h.finish().checks.verification, { passed: 0, total: 1 });
 });
 
-test("only unambiguous simple cat is a scored inspection deviation", () => {
+test("only literal cat and sed printing are scored inspection deviations", () => {
   const h = harness();
   h.assistant("goal");
   h.tool("read", { path: "a" });
   h.tool("bash", { command: "cat src/a.ts" });
   h.tool("bash", { command: "cat a b > joined" });
   h.tool("bash", { command: "cat -n test" });
-  assert.deepEqual(h.finish().checks.inspect, { passed: 1, total: 2 });
+  h.tool("bash", { command: "sed -n '12,30p' src/a.ts; sed -n '5p' src/b.ts" });
+  h.tool("bash", { command: "printf 'sed -n 1p a'; grep 'cat a' b" });
+  h.tool("bash", { command: "sed -n '1p' src/a.ts | head -1" });
+  assert.deepEqual(h.finish().checks.inspect, { passed: 1, total: 3 });
 });
 
 test("same-batch exact duplicate reads are scored; later intentional re-read is not", () => {
@@ -144,7 +148,9 @@ test("aggregate excludes aborted runs and renormalizes only observed dimensions"
   assert.equal(summary.weight, 10);
   assert.equal(summary.score, 0);
   assert.match(formatFeedback([bad])!, /修改前先 read/);
-  assert.equal(formatFeedback([bad, aborted]), undefined);
+  assert.match(formatFeedback([bad, aborted])!, /上一轮已中断或失败/);
+  assert.match(formatFeedback([bad, aborted])!, /修改前先 read/);
+  assert.doesNotMatch(formatFeedback([bad, aborted])!, /上一轮得分依据/);
 });
 
 test("feedback clears issues after a successful opportunity for the same check, without persisting raw data", () => {
@@ -212,4 +218,107 @@ test("failure of the last assistant response does not contribute to score", () =
   h.assistant("", false, "error");
   assert.equal(h.finish().outcome, "error");
   assert.equal(aggregate([h.finish()]).score, null);
+});
+
+test("actual codemode children count as evidence and are not double-counted", () => {
+  const h = harness();
+  h.assistant("goal");
+  const outer = { toolCallId: "parent", toolName: "codemode" };
+  h.o.toolStart({ ...outer, args: {} });
+  h.tool("read", { path: "a" }, true, true, "parent");
+  h.tool("edit", { path: "a" }, true, true, "parent");
+  h.tool("read", { path: "a" }, true, true, "parent");
+  h.tool("read", { path: "a" }, true, true, "parent");
+  h.tool("bash", { command: "node --test" }, true, true, "parent");
+  h.tool("read", { path: "blocked" }, false, false, "parent");
+  h.o.toolEnd({ ...outer, durationMs: 1, isError: false });
+  h.assistant("");
+  h.tool("edit", { path: "blocked" });
+  const r = h.finish();
+  assert.deepEqual(r.metrics.nested, { attempted: 6, executed: 5, notExecuted: 1, errors: 0 });
+  assert.equal(r.metrics.executed, 2);
+  assert.equal(r.metrics.effectiveExecuted, 6);
+  assert.equal(r.metrics.maxGap, 6);
+  assert.deepEqual(r.checks.progress, { passed: 0, total: 1 });
+  assert.deepEqual(r.checks.opening, { passed: 1, total: 1 });
+  assert.deepEqual(r.checks.editRead, { passed: 1, total: 2 });
+  assert.deepEqual(r.checks.inspect, { passed: 3, total: 3 });
+  assert.deepEqual(r.checks.duplicateRead, { passed: 3, total: 3 });
+  assert.equal(r.metrics.firstMutation?.nestedToolsBefore, 1);
+  assert.equal(r.metrics.firstMutation?.outputTokens, 2);
+  assert.match(formatReport([r]), /内层实际调用 5\/6/);
+  assert.match(formatFeedback([r])!, /效率观察，不扣分/);
+});
+
+test("overlapping identical nested reads are a duplicate, sequential ones are not", () => {
+  const h = harness();
+  h.assistant("goal");
+  const parent = { toolCallId: "p", toolName: "codemode" };
+  h.o.toolStart({ ...parent, args: {} });
+  for (const id of ["a", "b"]) h.o.toolStart({ toolCallId: id, toolName: "read", parentToolCallId: "p", args: { path: "a" } });
+  for (const id of ["a", "b"]) h.o.toolEnd({ toolCallId: id, toolName: "read", parentToolCallId: "p", isError: false, durationMs: 1 });
+  h.tool("read", { path: "a" }, true, true, "p");
+  h.o.toolEnd({ ...parent, durationMs: 1, isError: false });
+  assert.deepEqual(h.finish().checks.duplicateRead, { passed: 2, total: 3 });
+});
+
+const result = (text: string) => ({ content: [{ type: "text", text }] });
+const script = [
+  'cargo fmt --all -- --check > /tmp/fmt.log 2>&1',
+  'rc=$?',
+  'echo "fmt-check exit=$rc"',
+  'if [ "$rc" -ne 0 ]; then tail -40 /tmp/fmt.log; exit "$rc"; fi',
+  'cargo clippy --locked --all-features --all-targets -- -D warnings > /tmp/clippy.log 2>&1',
+  'rc=$?',
+  'echo "clippy exit=$rc"',
+  'if [ "$rc" -ne 0 ]; then tail -80 /tmp/clippy.log; exit "$rc"; fi',
+  'cargo test --locked --all-features > /tmp/test.log 2>&1',
+  'rc=$?',
+  'echo "test exit=$rc"',
+  "grep 'test result:' /tmp/test.log",
+  'if [ "$rc" -ne 0 ]; then grep -n -E \'FAILED|panicked at|failures:\' /tmp/test.log | head -60; fi',
+  'exit "$rc"',
+].join("\n");
+
+test("real shell status idiom grades each verification, ignores missing and ambiguous markers", () => {
+  const h = harness();
+  h.tool("bash", { command: script }, false, true, undefined, result("fmt-check exit=0\nclippy exit=1"));
+  assert.deepEqual(h.finish().checks.verification, { passed: 1, total: 2 });
+  h.tool("bash", { command: script }, true, true, undefined, result("fmt-check exit=0\nclippy exit=0\ntest exit=0"));
+  assert.deepEqual(h.finish().checks.verification, { passed: 3, total: 3 });
+  h.tool("bash", { command: "cargo test --locked --all-features > /tmp/other.log 2>&1" }, false);
+  assert.deepEqual(h.finish().checks.verification, { passed: 2, total: 3 });
+  h.tool("bash", { command: script }, true, true, undefined, result("fmt-check exit=0\nclippy exit=0\ntest exit=0\ntest exit=1"));
+  assert.deepEqual(h.finish().checks.verification, { passed: 2, total: 2 });
+  h.tool("bash", { command: "cargo fmt --all" });
+  assert.equal(h.finish().checks.verification, undefined);
+});
+
+test("read-only git summary after tests preserves actual validation", () => {
+  const h = harness();
+  h.tool("bash", { command: "node --test" });
+  h.tool("bash", { command: "git status --short; git diff --stat" });
+  assert.deepEqual(h.finish().checks.verification, { passed: 1, total: 1 });
+  const gitSummary = [
+    'git diff --check',
+    'rc=$?',
+    'echo "diff-check exit=$rc"',
+    'if [ "$rc" -ne 0 ]; then exit "$rc"; fi',
+    'git status --short',
+    'git diff --stat',
+    "echo '--- changed hunks headers ---'",
+    "git diff --unified=0 -- src/a.rs src/b.rs | grep -E '^@@|^\\+.*button' | head -120",
+  ].join("\n");
+  h.tool("bash", { command: gitSummary }, true, true, undefined, result("diff-check exit=0"));
+  assert.deepEqual(h.finish().checks.verification, { passed: 2, total: 2 });
+  h.tool("bash", { command: "git diff --output=/tmp/source.patch" });
+  assert.equal(h.finish().checks.verification, undefined);
+});
+
+test("arbitrary echo, pipes and non-adjacent exit codes cannot create proof", () => {
+  const h = harness();
+  h.tool("bash", { command: 'echo "test exit=0"' }, true, true, undefined, result("test exit=0"));
+  h.tool("bash", { command: "npm test | tail -10" });
+  h.tool("bash", { command: 'npm test\ntrue\nrc=$?\necho "test exit=$rc"' }, true, true, undefined, result("test exit=0"));
+  assert.equal(h.finish().checks.verification, undefined);
 });

@@ -1,26 +1,28 @@
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
+import { observeBash, verificationResults, type BashEvidence } from "./bash-evidence.ts";
 import { addCheck, type Checks, type Identity, type Report } from "./score.ts";
 
 type ToolStart = { toolCallId: string; toolName: string; args: unknown; parentToolCallId?: string };
-type ToolEnd = { toolCallId: string; toolName: string; isError: boolean; durationMs?: number; parentToolCallId?: string };
-type Pending = { name: string; builtin: boolean; path?: string; signature?: string; seen?: boolean; retry?: boolean; verification?: boolean; simpleCat?: boolean; batch: number };
-type Assistant = { role: "assistant"; content: readonly { type: string; text?: string }[]; stopReason?: string; usage?: { totalTokens?: number; output?: number } };
+type ToolEnd = { toolCallId: string; toolName: string; isError: boolean; durationMs?: number; parentToolCallId?: string; result?: unknown };
+type FirstMutation = NonNullable<Report["metrics"]["firstMutation"]>;
+type Pending = { name: string; builtin: boolean; parent?: string; hasExecutedChild?: boolean; path?: string; signature?: string; seen?: boolean; retry?: boolean; bash?: BashEvidence; batch: number; order: number; before: FirstMutation };
+type Assistant = { role: "assistant"; content: readonly { type: string; text?: string }[]; stopReason?: string; usage?: { totalTokens?: number; output?: number; input?: number; cacheRead?: number; cacheWrite?: number } };
 
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value) ?? "").digest("hex");
-const isSimpleCat = (command: string) => /^\s*cat\s+(?:--\s+)?(?:[^\s"'|&;<>`$()\\-][^\s"'|&;<>`$()\\]*|"[^"$`]+"|'[^']+')\s*$/.test(command);
-const isVerification = (command: string) => !/[|&;<>`$\n]/.test(command) && /^(?:npm\s+(?:run\s+)?(?:test|typecheck|lint|build)(?::[\w-]+)?|(?:pnpm|yarn)\s+(?:run\s+)?(?:test|typecheck|lint|build)(?::[\w-]+)?|node\s+--test|cargo\s+(?:test|check|clippy)|go\s+test|(?:python3?\s+-m\s+)?pytest|tsc\s+--noEmit|make\s+(?:test|check))(?:\s|$)/.test(command.trim());
 
 export class Observer {
   private readonly startTime = Date.now();
   private readonly checks: Checks = {};
   private readonly pending = new Map<string, Pending>();
   private readonly known = new Set<string>();
-  private readonly failedEdits = new Map<string, { signature: string; reread: boolean }>();
-  private readonly batchReads = new Set<string>();
+  private readonly failedEdits = new Map<string, boolean>();
+  private readonly batchReads = new Map<string, { path: string; order: number }>();
   private readonly validations = new Map<string, boolean>();
+  private readonly nested = { attempted: 0, executed: 0, notExecuted: 0, errors: 0 };
   private batch = 0;
+  private order = 0;
   private gap = 0;
   private maxGap = 0;
   private sawVisible = false;
@@ -29,10 +31,15 @@ export class Observer {
   private executed = 0;
   private notExecuted = 0;
   private errors = 0;
+  private effectiveExecuted = 0;
   private visibleUpdates = 0;
   private tokens = 0;
   private outputTokens = 0;
+  private inputTokens = 0;
+  private cacheReadTokens = 0;
+  private cacheWriteTokens = 0;
   private knownMutations = 0;
+  private firstMutation?: FirstMutation;
   private lastStop?: string;
 
   readonly identity: Identity;
@@ -59,78 +66,103 @@ export class Observer {
     this.lastStop = message.stopReason;
     this.tokens += message.usage?.totalTokens ?? 0;
     this.outputTokens += message.usage?.output ?? 0;
+    this.inputTokens += message.usage?.input ?? 0;
+    this.cacheReadTokens += message.usage?.cacheRead ?? 0;
+    this.cacheWriteTokens += message.usage?.cacheWrite ?? 0;
   }
 
   toolStart(event: ToolStart) {
-    if (event.parentToolCallId) return;
-    this.attempted++;
+    const parent = event.parentToolCallId;
+    const before = { elapsedMs: Date.now() - this.startTime, topToolsBefore: this.executed, nestedToolsBefore: this.nested.executed, assistantResponses: this.batch, outputTokens: this.outputTokens };
+    if (parent) this.nested.attempted++;
+    else this.attempted++;
     const builtin = this.builtins.has(event.toolName);
-    const info: Pending = { name: event.toolName, builtin, batch: this.batch };
+    const info: Pending = { name: event.toolName, builtin, parent, batch: this.batch, order: ++this.order, before };
     if (builtin && event.args && typeof event.args === "object") {
       const args = event.args as Record<string, unknown>;
       if (typeof args.path === "string" && ["read", "edit", "write"].includes(info.name)) {
         const path = args.path.startsWith("~/") ? resolve(homedir(), args.path.slice(2)) : resolve(this.cwd, args.path);
         info.path = path;
-        info.signature = digest({ ...args, path });
+        if (info.name === "read") info.signature = digest({ ...args, path });
         if (info.name === "edit") {
           info.seen = this.known.has(path);
-          const failed = this.failedEdits.get(path);
-          if (failed?.signature === info.signature) info.retry = failed.reread;
+          info.retry = this.failedEdits.get(path);
         }
       }
-      if (info.name === "bash" && typeof args.command === "string") {
-        info.simpleCat = isSimpleCat(args.command);
-        info.verification = isVerification(args.command);
-        if (info.verification) info.signature = digest(args.command.trim());
-      }
+      if (info.name === "bash" && typeof args.command === "string") info.bash = observeBash(args.command);
     }
     this.pending.set(event.toolCallId, info);
   }
 
   toolEnd(event: ToolEnd) {
-    if (event.parentToolCallId) return;
     const info = this.pending.get(event.toolCallId);
     if (!info) return;
     this.pending.delete(event.toolCallId);
-    // Pi exposes durationMs only for actual execution, not blocked/invalid calls.
-    if (event.durationMs === undefined) { this.notExecuted++; return; }
-    this.executed++;
-    this.firstToolVisible ??= this.sawVisible;
-    this.maxGap = Math.max(this.maxGap, ++this.gap);
-    if (event.isError) this.errors++;
+    // Only completed execution has durationMs; a blocked child is not evidence.
+    if (event.durationMs === undefined) {
+      if (info.parent) this.nested.notExecuted++;
+      else this.notExecuted++;
+      return;
+    }
+    if (info.parent) {
+      this.nested.executed++;
+      if (event.isError) this.nested.errors++;
+      const parent = this.pending.get(info.parent);
+      if (parent) parent.hasExecutedChild = true;
+    } else {
+      this.executed++;
+      if (event.isError) this.errors++;
+    }
+    // Count real operations once, not both the codemode container and its children.
+    if (!info.hasExecutedChild) {
+      this.effectiveExecuted++;
+      this.firstToolVisible ??= this.sawVisible;
+      this.maxGap = Math.max(this.maxGap, ++this.gap);
+    }
     if (!info.builtin) return;
 
     if (info.name === "read" && info.path && info.signature && !event.isError) {
       this.known.add(info.path);
-      const failed = this.failedEdits.get(info.path);
-      if (failed) failed.reread = true;
+      if (this.failedEdits.has(info.path)) this.failedEdits.set(info.path, true);
       addCheck(this.checks, "inspect", true);
-      const key = `${info.batch}:${info.signature}`;
-      addCheck(this.checks, "duplicateRead", !this.batchReads.has(key));
-      this.batchReads.add(key);
+      const key = info.batch + ":" + info.signature;
+      const previous = this.batchReads.get(key);
+      // Sequential reads inside codemode may deliberately inspect fresh state.
+      addCheck(this.checks, "duplicateRead", !previous || (Boolean(info.parent) && previous.order < info.order));
+      this.batchReads.set(key, { path: info.path, order: ++this.order });
     }
-    if (info.name === "edit" && info.path && info.signature) {
+    if (info.name === "edit" && info.path) {
       addCheck(this.checks, "editRead", Boolean(info.seen));
       if (info.retry !== undefined) addCheck(this.checks, "retry", info.retry);
-      if (event.isError) this.failedEdits.set(info.path, { signature: info.signature, reread: false });
+      if (event.isError) this.failedEdits.set(info.path, false);
       else this.failedEdits.delete(info.path);
     }
     if ((info.name === "edit" || info.name === "write") && info.path && !event.isError) {
       this.known.add(info.path);
       this.knownMutations++;
+      this.firstMutation ??= info.before;
       this.validations.clear();
+      for (const [key, read] of this.batchReads) if (read.path === info.path) this.batchReads.delete(key);
     }
-    if (info.simpleCat) addCheck(this.checks, "inspect", false);
-    if (info.verification && info.signature) this.validations.set(info.signature, !event.isError);
-    else if (info.name === "bash" && !info.simpleCat && !event.isError) {
+    if (info.bash?.inspection) addCheck(this.checks, "inspect", false);
+    if (info.bash?.verification) {
+      for (const { command, passed } of verificationResults(info.bash.verification, event.result, event.isError)) {
+        if (!command) {
+          this.validations.clear();
+          this.batchReads.clear();
+        } else if (passed === undefined) this.validations.delete(digest(command));
+        else this.validations.set(digest(command), passed);
+      }
+    } else if (info.name === "bash" && !info.bash?.onlyInspection && !event.isError) {
       // Arbitrary shell commands may mutate files; retain no proof of subsequent verification.
       this.validations.clear();
+      this.batchReads.clear();
     }
   }
 
   finish(aborted: boolean, errored = false): Report {
     const checks: Checks = Object.fromEntries(Object.entries(this.checks).map(([key, count]) => [key, { ...count }]));
-    if (this.executed >= 5) addCheck(checks, "opening", Boolean(this.firstToolVisible));
+    if (this.effectiveExecuted >= 5) addCheck(checks, "opening", Boolean(this.firstToolVisible));
     for (const success of this.validations.values()) addCheck(checks, "verification", success);
     return {
       version: 1,
@@ -138,7 +170,13 @@ export class Observer {
       timestamp: Date.now(),
       outcome: aborted || this.lastStop === "aborted" ? "aborted" : errored || this.lastStop === "error" ? "error" : "completed",
       checks,
-      metrics: { attempted: this.attempted, executed: this.executed, notExecuted: this.notExecuted, errors: this.errors, maxGap: this.maxGap, visibleUpdates: this.visibleUpdates, durationMs: Date.now() - this.startTime, tokens: this.tokens, outputTokens: this.outputTokens, knownMutations: this.knownMutations },
+      metrics: {
+        attempted: this.attempted, executed: this.executed, notExecuted: this.notExecuted, errors: this.errors,
+        nested: { ...this.nested }, effectiveExecuted: this.effectiveExecuted, firstMutation: this.firstMutation,
+        maxGap: this.maxGap, visibleUpdates: this.visibleUpdates, durationMs: Date.now() - this.startTime, tokens: this.tokens,
+        outputTokens: this.outputTokens, inputTokens: this.inputTokens, cacheReadTokens: this.cacheReadTokens,
+        cacheWriteTokens: this.cacheWriteTokens, knownMutations: this.knownMutations,
+      },
     };
   }
 }
