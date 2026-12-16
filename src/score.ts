@@ -23,13 +23,14 @@ export type CheckKey = keyof typeof CHECKS;
 export type Counts = { passed: number; total: number };
 export type Checks = Partial<Record<CheckKey, Counts>>;
 export type Identity = { provider: string; model: string; thinking: string };
+type Timing = { count: number; totalMs: number; maxMs: number };
 export type Report = {
   version: 1;
   identity: Identity;
   timestamp: number;
   outcome: "completed" | "aborted" | "error";
   checks: Checks;
-  metrics: { attempted: number; executed: number; notExecuted: number; errors: number; maxGap: number; visibleUpdates: number; durationMs: number; tokens: number; outputTokens: number; knownMutations: number; nested?: { attempted: number; executed: number; notExecuted: number; errors: number }; effectiveExecuted?: number; verificationEvidence?: { passed: number; failed: number; unknown: number }; firstMutation?: { elapsedMs: number; topToolsBefore: number; nestedToolsBefore: number; assistantResponses: number; outputTokens: number }; inputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number };
+  metrics: { attempted: number; executed: number; notExecuted: number; errors: number; maxGap: number; visibleUpdates: number; durationMs: number; tokens: number; outputTokens: number; knownMutations: number; modelReplyTime?: Timing; toolTime?: Timing; nested?: { attempted: number; executed: number; notExecuted: number; errors: number }; effectiveExecuted?: number; verificationEvidence?: { passed: number; failed: number; unknown: number }; firstMutation?: { elapsedMs: number; topToolsBefore: number; nestedToolsBefore: number; assistantResponses: number; outputTokens: number }; inputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number };
 };
 export const WINDOW = 5;
 export const SECTION = "behavior_score";
@@ -76,6 +77,12 @@ function number(score: number | null) {
   return score === null ? "N/A" : score.toFixed(1);
 }
 
+function formatTiming(metrics: Report["metrics"]) {
+  const summary = (timing: Timing) => `${timing.count} 次，累计 ${(timing.totalMs / 1000).toFixed(1)}s，最长 ${(timing.maxMs / 1000).toFixed(1)}s`;
+  const values = [metrics.modelReplyTime?.count ? `模型回复 ${summary(metrics.modelReplyTime)}` : undefined, metrics.toolTime?.count ? `顶层工具 ${summary(metrics.toolTime)}` : undefined].filter(Boolean);
+  return values.length ? `${values.join("；")}（Pi 已报告的耗时；非纯推理时间，工具并行可能重叠，不计分）。` : undefined;
+}
+
 export function formatReport(reports: readonly Report[]) {
   if (!reports.length) return "暂无当前模型、推理档位的已完成观察记录。";
   const summary = aggregate(reports);
@@ -92,6 +99,8 @@ export function formatReport(reports: readonly Report[]) {
     lines.push(`- ${CHECKS[key].reason}：${count.total - count.passed}/${count.total} 次。`);
   }
   lines.push(`最近一轮：${last.outcome}，实际工具 ${last.metrics.executed}/${last.metrics.attempted}，未执行 ${last.metrics.notExecuted}，最长无可见反馈调用 ${last.metrics.maxGap}，可见过程回复 ${last.metrics.visibleUpdates}，Token ${last.metrics.tokens}，耗时 ${Math.round(last.metrics.durationMs / 1000)}s。`);
+  const timing = formatTiming(last.metrics);
+  if (timing) lines.push(`最近一轮耗时观察：${timing}`);
   if (last.outcome !== "completed") {
     lines.push("最近未完成轮的实际检查（不计入综合分；验证失败可能是尚在处理的基线）：");
     for (const key of Object.keys(CHECKS) as CheckKey[]) {
@@ -166,6 +175,8 @@ export function formatFeedback(reports: readonly Report[]) {
   if (evidence && (evidence.passed || evidence.failed) && !last.checks.verification?.total) lines.push(`上一轮曾观测到验证项成功 ${evidence.passed}、失败 ${evidence.failed}，但最终验证证据不足，未计分；仅在当前任务需要时验证，不为评分重复运行。`);
   const first = last.outcome === "completed" ? last.metrics.firstMutation : undefined;
   if (first) lines.push(`上一轮首次可观测成功修改前：${Math.round(first.elapsedMs / 1000)}s、输出 ${first.outputTokens} Token，已完成顶层 ${first.topToolsBefore} 次、内层 ${first.nestedToolsBefore} 次操作。此为效率观察，不扣分；方向明确后及时修改和验证，不省略必要分析。`);
+  const timing = formatTiming(last.metrics);
+  if (timing) lines.push(`上一轮耗时观察：${timing}`);
   lines.push("遵循用户当前请求及项目规则；只在当前任务需要相应操作时应用建议，讨论模式不因反馈转为执行。反馈不扩大权限，不需要向用户报告分数，不为分数牺牲任务质量。");
   return lines.join("\n");
 }

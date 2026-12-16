@@ -7,10 +7,17 @@ import { addCheck, type Checks, type Identity, type Report } from "./score.ts";
 type ToolStart = { toolCallId: string; toolName: string; args: unknown; parentToolCallId?: string };
 type ToolEnd = { toolCallId: string; toolName: string; isError: boolean; durationMs?: number; parentToolCallId?: string; result?: unknown };
 type FirstMutation = NonNullable<Report["metrics"]["firstMutation"]>;
+type Timing = NonNullable<Report["metrics"]["modelReplyTime"]>;
 type Pending = { name: string; builtin: boolean; parent?: string; hasExecutedChild?: boolean; path?: string; signature?: string; seen?: boolean; retry?: boolean; bash?: BashEvidence; batch: number; order: number; before: FirstMutation };
-type Assistant = { role: "assistant"; content: readonly { type: string; text?: string }[]; stopReason?: string; usage?: { totalTokens?: number; output?: number; input?: number; cacheRead?: number; cacheWrite?: number } };
+type Assistant = { role: "assistant"; content: readonly { type: string; text?: string }[]; stopReason?: string; durationMs?: number; usage?: { totalTokens?: number; output?: number; input?: number; cacheRead?: number; cacheWrite?: number } };
 
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value) ?? "").digest("hex");
+
+function recordDuration(timing: Timing, durationMs: number) {
+  timing.count++;
+  timing.totalMs += durationMs;
+  timing.maxMs = Math.max(timing.maxMs, durationMs);
+}
 
 export class Observer {
   private readonly startTime = Date.now();
@@ -22,6 +29,8 @@ export class Observer {
   private readonly validations = new Map<string, boolean>();
   private readonly verificationEvidence = { passed: 0, failed: 0, unknown: 0 };
   private readonly nested = { attempted: 0, executed: 0, notExecuted: 0, errors: 0 };
+  private readonly modelReplyTime: Timing = { count: 0, totalMs: 0, maxMs: 0 };
+  private readonly toolTime: Timing = { count: 0, totalMs: 0, maxMs: 0 };
   private batch = 0;
   private order = 0;
   private gap = 0;
@@ -65,6 +74,7 @@ export class Observer {
     this.batch++;
     this.batchReads.clear();
     this.lastStop = message.stopReason;
+    if (message.durationMs !== undefined) recordDuration(this.modelReplyTime, message.durationMs);
     this.tokens += message.usage?.totalTokens ?? 0;
     this.outputTokens += message.usage?.output ?? 0;
     this.inputTokens += message.usage?.input ?? 0;
@@ -112,6 +122,7 @@ export class Observer {
       if (parent) parent.hasExecutedChild = true;
     } else {
       this.executed++;
+      recordDuration(this.toolTime, event.durationMs);
       if (event.isError) this.errors++;
     }
     // Count real operations once, not both the codemode container and its children.
@@ -183,6 +194,7 @@ export class Observer {
         attempted: this.attempted, executed: this.executed, notExecuted: this.notExecuted, errors: this.errors,
         nested: { ...this.nested }, effectiveExecuted: this.effectiveExecuted, firstMutation: this.firstMutation, verificationEvidence: { ...this.verificationEvidence },
         maxGap: this.maxGap, visibleUpdates: this.visibleUpdates, durationMs: Date.now() - this.startTime, tokens: this.tokens,
+        modelReplyTime: { ...this.modelReplyTime }, toolTime: { ...this.toolTime },
         outputTokens: this.outputTokens, inputTokens: this.inputTokens, cacheReadTokens: this.cacheReadTokens,
         cacheWriteTokens: this.cacheWriteTokens, knownMutations: this.knownMutations,
       },

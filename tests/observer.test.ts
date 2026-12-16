@@ -26,6 +26,27 @@ test("chat-only rounds have no measurable score; no fake task-completion grade",
   assert.match(formatReport([report]), /任务完成: N\/A/);
 });
 
+test("observed reply timing and top-level tools remain separate from scores", () => {
+  const h = harness();
+  h.o.assistant({ role: "assistant", content: [{ type: "text", text: "goal" }, { type: "toolCall" }], durationMs: 1200 });
+  h.o.assistant({ role: "assistant", content: [{ type: "toolCall" }], durationMs: 3400 });
+  const parent = { toolCallId: "p", toolName: "codemode" };
+  h.o.toolStart({ ...parent, args: {} });
+  h.tool("read", { path: "foo.ts" }, true, true, "p");
+  h.o.toolEnd({ ...parent, durationMs: 800, isError: false });
+  h.tool("read", { path: "bar.ts" }, false, false);
+  h.tool("edit", { path: "unread.ts" });
+  h.assistant("done", false);
+  const report = h.finish();
+  assert.deepEqual(report.metrics.modelReplyTime, { count: 2, totalMs: 4600, maxMs: 3400 });
+  assert.deepEqual(report.metrics.toolTime, { count: 2, totalMs: 801, maxMs: 800 });
+  assert.match(formatReport([report]), /模型回复 2 次，累计 4\.6s，最长 3\.4s/);
+  assert.match(formatFeedback([report])!, /顶层工具 2 次，累计 0\.8s，最长 0\.8s/);
+  const old = { ...report, metrics: { ...report.metrics, modelReplyTime: undefined, toolTime: undefined } };
+  assert.deepEqual(aggregate([report]), aggregate([old]));
+  assert.doesNotMatch(formatReport([old]), /耗时观察/);
+});
+
 test("read before edit is scored in the same run and paths are normalized", () => {
   const h = harness();
   h.assistant("goal");
