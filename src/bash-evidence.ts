@@ -6,7 +6,19 @@ const sed = new RegExp(String.raw`^sed\s+-n\s+(?:'\d+(?:,\d+)?p'|"\d+(?:,\d+)?p"
 const isInspection = (statement: string) => cat.test(statement) || sed.test(statement);
 const gitRead = /^(?:git status(?: --(?:short|branch)| -sb)*|git diff --(?:stat|shortstat|name-only|name-status)|git log -\d+ --oneline)$/;
 const gitHunks = new RegExp(String.raw`^git diff --unified=\d+ --(?:\s+${file})+\s+\|\s+grep -E '[^'\n]+'\s+\|\s+head -\d+` + "$");
-const readOnly = (line: string) => isInspection(line) || gitRead.test(line) || gitHunks.test(line) || /^echo '[^'\n]*'$/.test(line);
+// Only literal grep/file diagnostics and bounded output pipes are read-only evidence.
+const limitOutput = String.raw`(?:\s+\|\s+(?:head|tail)(?:\s+(?:-\d+|-n\s+\d+))?)?`;
+const paths = String.raw`(?:\s+${file})+`;
+const grepOptions = String.raw`(?:-[nREiFvrIlHhcosq]+|-[ABC]\d+|-[ABC]\s+\d+)`;
+// grep can print context with options on either side of the pattern; literal glob paths are safe for reading.
+const grepPaths = String.raw`(?:\s+(?:${file}|[A-Za-z0-9_./-]*\*[A-Za-z0-9_./*-]*))+`;
+const grep = new RegExp(String.raw`^grep\s+(?:${grepOptions}\s+)*(?:--\s+)?\x27[^\x27\n]+\x27(?:\s+${grepOptions})*${grepPaths}${limitOutput}` + "$");
+const peek = new RegExp(String.raw`^(?:head|tail)\s+(?:-\d+|-n\s+\d+)${paths}` + "$");
+const gitFiles = new RegExp(String.raw`^git diff --${paths}${limitOutput}` + "$");
+function readOnly(line: string) {
+  const command = line.replace(/\s+\|\|\s+true$/, "").replace(/\s+2>\s*\/dev\/null$/, "");
+  return isInspection(command) || grep.test(command) || peek.test(command) || gitRead.test(command) || gitHunks.test(command) || gitFiles.test(command) || /^echo '[^'\n]*'$/.test(command);
+}
 
 function statements(command: string): string[] | undefined {
   const parts: string[] = [];
@@ -26,7 +38,7 @@ function statements(command: string): string[] | undefined {
     if (c === "'" || c === '"') { quote = c; continue; }
     // Do not interpret conditionals, here-docs, expansions, or shell comments.
     if (c === "`" || c === "#" || "(){}".includes(c) || command.startsWith("<<", i) ||
-      command.startsWith("&&", i) || command.startsWith("||", i) || c === "&") return undefined;
+      command.startsWith("&&", i) || c === "&") return undefined;
     if (c === ";" || c === "\n") {
       const part = command.slice(start, i).trim();
       if (part) parts.push(part);
@@ -42,7 +54,7 @@ function statements(command: string): string[] | undefined {
 
 const tempLog = String.raw`(?:/(?:private/)?tmp/[A-Za-z0-9_./-]+\.log|/dev/null)`;
 const redirect = new RegExp(String.raw`\s+>\s*${tempLog}(?:\s+2>&1)?$`);
-const verify = /^(?:npm\s+(?:run\s+)?(?:test|typecheck|lint|build)(?::[\w-]+)?|(?:pnpm|yarn)\s+(?:run\s+)?(?:test|typecheck|lint|build)(?::[\w-]+)?|node\s+--test|cargo\s+(?:test|check|clippy|build)|go\s+test|(?:python3?\s+-m\s+)?pytest|tsc\s+--noEmit|make\s+(?:test|check)|git\s+diff\s+--check)(?:\s|$)/;
+const verify = /^(?:npm\s+(?:run\s+)?(?:test|typecheck|lint|build)(?::[\w-]+)?|(?:pnpm|yarn)\s+(?:run\s+)?(?:test|typecheck|lint|build)(?::[\w-]+)?|node\s+--test|cargo\s+(?:test|check|clippy|build)|go\s+test|(?:python3?\s+-m\s+)?pytest|tsc\s+--noEmit|make\s+(?:test|check)|git\s+diff\s+--check|(?:bash\s+)?(?:\.\/)?scripts\/(?:[\w-]+-(?:probe|check|test)|test|check|lint|verify|probe)\.sh)(?:\s|$)/;
 function validationCommand(line: string) {
   const command = line.replace(redirect, "").trim();
   if (/[|&;<>`$\n]/.test(command)) return undefined;
@@ -81,12 +93,15 @@ function reportedVerification(command: string): Verification | undefined {
     if (!variable) return undefined;
     if (diagnostic.test(line) || readOnly(line)) continue;
     if (line === `exit "$${variable}"` && i === lines.length - 1) continue;
-    const guard = /^if \[ "\$([A-Za-z_]\w*)" -ne 0 \]; then (.+); fi$/.exec(line);
+    const guard = /^if \[ "\$([A-Za-z_]\w*)" -ne 0 \]; then (.+?)(?:; else (.+))?; fi$/.exec(line);
     if (guard?.[1] === variable) {
-      const body = statements(guard[2] ?? "");
-      // statements() rejects expansions in unquoted control syntax, not "$rc".
-      if (body?.length && body.every((part, j) => diagnostic.test(part) ||
-        (j === body.length - 1 && part === `exit "$${variable}"`))) continue;
+      // Accept only explicit read-only diagnostic branches or a final exit with the captured status.
+      const branches = [guard[2]!, ...(guard[3] ? [guard[3]] : [])];
+      if (branches.every(branch => {
+        const body = statements(branch);
+        return body?.length && body.every((part, j) => readOnly(part) || diagnostic.test(part) ||
+          (j === body.length - 1 && part === `exit "$${variable}"`));
+      })) continue;
     }
     return undefined;
   }
@@ -97,7 +112,7 @@ export function observeBash(command: string): BashEvidence {
   const parts = statements(command);
   const direct = validationCommand(command);
   return {
-    inspection: !!parts?.some(isInspection),
+    inspection: !!parts?.some(part => isInspection(part.replace(/\s+\|\|\s+true$/, ""))),
     onlyInspection: !!parts?.length && parts.every(readOnly),
     verification: direct ? { direct } : reportedVerification(command),
   };

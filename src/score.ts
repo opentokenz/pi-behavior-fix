@@ -92,6 +92,14 @@ export function formatReport(reports: readonly Report[]) {
     lines.push(`- ${CHECKS[key].reason}：${count.total - count.passed}/${count.total} 次。`);
   }
   lines.push(`最近一轮：${last.outcome}，实际工具 ${last.metrics.executed}/${last.metrics.attempted}，未执行 ${last.metrics.notExecuted}，最长无可见反馈调用 ${last.metrics.maxGap}，可见过程回复 ${last.metrics.visibleUpdates}，Token ${last.metrics.tokens}，耗时 ${Math.round(last.metrics.durationMs / 1000)}s。`);
+  if (last.outcome !== "completed") {
+    lines.push("最近未完成轮的实际检查（不计入综合分；验证失败可能是尚在处理的基线）：");
+    for (const key of Object.keys(CHECKS) as CheckKey[]) {
+      const count = last.checks[key];
+      if (count?.total) lines.push(`- ${CHECKS[key].positive}：${count.passed}/${count.total} 次。`);
+    }
+  }
+  lines.push(`最近一轮观测到的成功 edit/write：${last.metrics.knownMutations} 次（不含其他未识别的修改方式）。`);
   if (last.metrics.knownMutations && !last.checks.verification?.total) lines.push("最近一轮未观察到最后一次已知修改后的可识别验证命令；这不证明未验证或一定需要测试。");
   if (last.metrics.nested) lines.push(`顶层实际调用 ${last.metrics.executed}/${last.metrics.attempted}；内层实际调用 ${last.metrics.nested.executed}/${last.metrics.nested.attempted}（错误 ${last.metrics.nested.errors}）；去重后的实际操作 ${last.metrics.effectiveExecuted}。`);
   const first = last.metrics.firstMutation;
@@ -105,17 +113,20 @@ export function formatReport(reports: readonly Report[]) {
 export function formatFeedback(reports: readonly Report[]) {
   const summary = aggregate(reports);
   const last = reports.at(-1);
-  if (!last || summary.score === null) return undefined;
+  if (!last) return undefined;
   const latest = aggregate([last]);
-  // Only a later observable opportunity for the same check can confirm improvement.
+  // A completed pass clears an issue. Interrupted runs may establish a concrete violation,
+  // but cannot establish completion or judge an unfinished validation/fix cycle.
   const issues = (Object.keys(CHECKS) as CheckKey[]).flatMap(key => {
     for (let i = reports.length - 1; i >= 0; i--) {
       const report = reports[i]!;
       const count = report.checks[key];
-      if (report.outcome !== "completed" || !count?.total) continue;
+      if (!count?.total) continue;
+      const partial = report.outcome !== "completed";
+      if (partial && (key === "verification" || count.passed === count.total)) continue;
       if (count.passed === count.total) return [];
       const weight = DIMENSIONS.find(d => d.key === CHECKS[key].dimension)!.weight;
-      return [{ key, count, age: reports.length - i, impact: weight * (1 - count.passed / count.total) }];
+      return [{ key, count, age: reports.length - i, partial, impact: weight * (1 - count.passed / count.total) }];
     }
     return [];
   }).sort((a, b) => b.impact - a.impact || a.age - b.age).slice(0, 3);
@@ -134,8 +145,8 @@ export function formatFeedback(reports: readonly Report[]) {
   }
   if (issues.length) {
     lines.push(issues.some(issue => issue.age === 1) ? "上一轮需改进（含近期尚未确认改正项）：" : "近期尚未确认改正：");
-    for (const { key, count, age } of issues) {
-      const source = age === 1 ? "上一轮" : `最近一次可评价：距本轮 ${age} 轮`;
+    for (const { key, count, age, partial } of issues) {
+      const source = (age === 1 ? "上一轮" : `最近一次可评价：距本轮 ${age} 轮`) + (partial ? "；中断/失败轮已观测行为，不计入综合分" : "");
       lines.push(`- ${CHECKS[key].reason}：${count.total - count.passed}/${count.total}（${source}）。当前任务涉及该操作时：${CHECKS[key].action}`);
     }
   } else {

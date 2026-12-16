@@ -315,6 +315,61 @@ test("read-only git summary after tests preserves actual validation", () => {
   assert.equal(h.finish().checks.verification, undefined);
 });
 
+test("real build and GUI probe statuses survive safe post-validation reading", () => {
+  const h = harness();
+  const command = [
+    'cargo build --release --locked --features gui --bin rex-lite > /tmp/build.log 2>&1',
+    'build_rc=$?',
+    'echo "release-build exit=$build_rc"',
+    'if [ "$build_rc" -ne 0 ]; then tail -80 /tmp/build.log; exit "$build_rc"; fi',
+    'bash scripts/feature-probe.sh > /tmp/feature.log 2>&1',
+    'probe_rc=$?',
+    'echo "feature-probe exit=$probe_rc"',
+    'if [ "$probe_rc" -ne 0 ]; then grep -n -E \'FAIL|failed|panicked|error\' /tmp/feature.log | head -80; tail -40 /tmp/feature.log; else tail -8 /tmp/feature.log; fi',
+    'exit "$probe_rc"',
+  ].join("\n");
+  h.tool("bash", { command }, false, true, undefined, result("release-build exit=0\nfeature-probe exit=1"));
+  assert.deepEqual(h.finish().checks.verification, { passed: 1, total: 2 });
+  h.tool("bash", { command: "grep -n 'sidebar filter' -B20 -A35 src/a.rs | head -220; sed -n '1,25p' /tmp/feature.log; grep -RIn 'focus' src/bin/*.rs || true; git diff -- src/a.rs | head" });
+  assert.deepEqual(h.finish().checks.verification, { passed: 1, total: 2 });
+  assert.deepEqual(h.finish().checks.inspect, { passed: 0, total: 1 });
+  const retry = [
+    'bash scripts/feature-probe.sh > /tmp/retry.log 2>&1',
+    'rc=$?',
+    'echo "feature-probe rerun exit=$rc"',
+    'if [ "$rc" -ne 0 ]; then grep -n -E \'FAIL|focus\' /tmp/retry.log | head -40; else tail -8 /tmp/retry.log; fi',
+    'exit "$rc"',
+  ].join("\n");
+  h.tool("bash", { command: retry }, true, true, undefined, result("feature-probe rerun exit=0"));
+  assert.deepEqual(h.finish().checks.verification, { passed: 2, total: 2 });
+  h.tool("bash", { command: retry.replace("else tail -8 /tmp/retry.log", "else touch source.ts") }, true, true, undefined, result("feature-probe rerun exit=0"));
+  assert.equal(h.finish().checks.verification, undefined);
+  h.tool("bash", { command: "bash scripts/deploy.sh" });
+  assert.equal(h.finish().checks.verification, undefined);
+});
+
+test("unfinished rounds retain witnessed violations but never award scores or grade baseline failures", () => {
+  const h = harness();
+  h.assistant("goal");
+  h.tool("bash", { command: "sed -n '1p' a" });
+  h.tool("bash", { command: "bash scripts/feature-probe.sh" }, false);
+  const aborted = h.finish(true);
+  assert.deepEqual(aborted.checks.verification, { passed: 0, total: 1 });
+  assert.equal(aggregate([aborted]).score, null);
+  assert.match(formatReport([aborted]), /最近未完成轮的实际检查（不计入综合分/);
+  assert.match(formatReport([aborted]), /使用 read 检查文本：0\/1 次/);
+  assert.match(formatReport([aborted]), /可识别验证命令成功退出：0\/1 次/);
+  const feedback = formatFeedback([aborted])!;
+  assert.match(feedback, /中断\/失败轮已观测行为，不计入综合分/);
+  assert.match(feedback, /优先 read 检查文本文件/);
+  assert.doesNotMatch(feedback, /排查失败并重新运行验证/);
+  const correction = harness();
+  correction.assistant("goal");
+  correction.tool("read", { path: "a" });
+  assert.match(formatFeedback([aborted, correction.finish(true)])!, /优先 read 检查文本文件/);
+  assert.doesNotMatch(formatFeedback([aborted, correction.finish()])!, /优先 read 检查文本文件/);
+});
+
 test("arbitrary echo, pipes and non-adjacent exit codes cannot create proof", () => {
   const h = harness();
   h.tool("bash", { command: 'echo "test exit=0"' }, true, true, undefined, result("test exit=0"));
