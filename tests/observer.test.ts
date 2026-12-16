@@ -90,15 +90,31 @@ test("communication uses the next response opportunity, not arbitrary parallel-b
   h.assistant("goal");
   for (let i = 0; i < 12; i++) h.tool("read", { path: String(i) });
   h.assistant("confirmed facts");
-  for (let i = 0; i < 8; i++) h.tool("read", { path: String(i) });
+  for (let i = 0; i < 9; i++) h.tool("read", { path: String(i) });
   h.assistant("");
+  assert.deepEqual(h.finish().checks.progress, { passed: 1, total: 1 });
   h.tool("read", { path: "other" });
+  h.assistant("");
   h.assistant("final", false);
   const r = h.finish();
   assert.deepEqual(r.checks.opening, { passed: 1, total: 1 });
   assert.deepEqual(r.checks.progress, { passed: 1, total: 2 });
+  assert.equal(r.metrics.progressAfter, 10);
   assert.equal(r.metrics.maxGap, 12);
   assert.equal(r.metrics.visibleUpdates, 2);
+});
+
+test("old five-call progress reports do not trigger current corrections or mix with ten-call checks", () => {
+  const h = harness();
+  h.assistant("goal");
+  for (let i = 0; i < 10; i++) h.tool("read", { path: String(i) });
+  h.assistant("progress");
+  const now = h.finish();
+  const old = { ...now, metrics: { ...now.metrics, progressAfter: undefined }, checks: { ...now.checks, progress: { passed: 0, total: 1 } } };
+  assert.deepEqual(aggregate([old]).checks.progress, { passed: 0, total: 1 });
+  assert.deepEqual(aggregate([old, now]).checks.progress, { passed: 1, total: 1 });
+  assert.doesNotMatch(formatFeedback([old])!, /下一次继续调用工具时没有可见反馈/);
+  assert.match(formatReport([old, now]), /不同进度反馈检查间隔/);
 });
 
 test("thinking and blocked attempts do not count as visible progress or executed tools", () => {
@@ -260,7 +276,7 @@ test("actual codemode children count as evidence and are not double-counted", ()
   assert.equal(r.metrics.executed, 2);
   assert.equal(r.metrics.effectiveExecuted, 6);
   assert.equal(r.metrics.maxGap, 6);
-  assert.deepEqual(r.checks.progress, { passed: 0, total: 1 });
+  assert.equal(r.checks.progress, undefined);
   assert.deepEqual(r.checks.opening, { passed: 1, total: 1 });
   assert.deepEqual(r.checks.editRead, { passed: 1, total: 2 });
   assert.deepEqual(r.checks.inspect, { passed: 3, total: 3 });

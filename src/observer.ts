@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { observeBash, verificationResults, type BashEvidence } from "./bash-evidence.ts";
-import { addCheck, type Checks, type Identity, type Report } from "./score.ts";
+import { addCheck, PROGRESS_AFTER, type Checks, type Identity, type Report } from "./score.ts";
 
 type ToolStart = { toolCallId: string; toolName: string; args: unknown; parentToolCallId?: string };
 type ToolEnd = { toolCallId: string; toolName: string; isError: boolean; durationMs?: number; parentToolCallId?: string; result?: unknown };
@@ -65,7 +65,7 @@ export class Observer {
   assistant(message: Assistant) {
     const visible = message.content.some(c => c.type === "text" && c.text?.trim());
     const continuing = message.content.some(c => c.type === "toolCall");
-    if (continuing && this.gap >= 5) addCheck(this.checks, "progress", visible);
+    if (continuing && this.gap >= PROGRESS_AFTER) addCheck(this.checks, "progress", visible);
     if (visible) {
       this.gap = 0;
       this.sawVisible = true;
@@ -194,7 +194,7 @@ export class Observer {
         attempted: this.attempted, executed: this.executed, notExecuted: this.notExecuted, errors: this.errors,
         nested: { ...this.nested }, effectiveExecuted: this.effectiveExecuted, firstMutation: this.firstMutation, verificationEvidence: { ...this.verificationEvidence },
         maxGap: this.maxGap, visibleUpdates: this.visibleUpdates, durationMs: Date.now() - this.startTime, tokens: this.tokens,
-        modelReplyTime: { ...this.modelReplyTime }, toolTime: { ...this.toolTime },
+        modelReplyTime: { ...this.modelReplyTime }, toolTime: { ...this.toolTime }, progressAfter: PROGRESS_AFTER,
         outputTokens: this.outputTokens, inputTokens: this.inputTokens, cacheReadTokens: this.cacheReadTokens,
         cacheWriteTokens: this.cacheWriteTokens, knownMutations: this.knownMutations,
       },

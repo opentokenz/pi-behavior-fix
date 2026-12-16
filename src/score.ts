@@ -9,13 +9,15 @@ export const DIMENSIONS = [
   { key: "efficiency", label: "执行效率（同批重复读取）", weight: 5 },
 ] as const;
 
+export const PROGRESS_AFTER = 10;
+
 export const CHECKS = {
   retry: { dimension: "instruction", positive: "失败 edit 重试前重新读取", reason: "失败的 edit 再次操作同一文件前未观察到重新读取", action: "edit 失败后先 read 对应文件，再重试。" },
   verification: { dimension: "verification", positive: "可识别验证命令成功退出", reason: "最近一次可识别的验证命令未成功", action: "排查失败并重新运行验证；如不能通过，明确报告。" },
   editRead: { dimension: "tools", positive: "edit 前观察到本轮成功读写该文件", reason: "edit 前未观察到本轮成功读取或自行写入该文件", action: "修改前先 read 实际文件，不要依赖记忆。" },
   inspect: { dimension: "tools", positive: "使用 read 检查文本", reason: "使用简单 cat 或 sed -n 代替 read 检查文本", action: "优先 read 检查文本文件。" },
   opening: { dimension: "communication", positive: "复杂任务首个工具前有可见说明", reason: "至少 5 次实际操作的任务在首次工具前没有可见说明", action: "复杂任务开始前简述目标与下一步。" },
-  progress: { dimension: "communication", positive: "到达反馈机会后有可见反馈", reason: "累积至少 5 次实际操作后，下一次继续调用工具时没有可见反馈", action: "继续调用工具前简短报告已确认事实和下一步；无需重复审批。" },
+  progress: { dimension: "communication", positive: "到达反馈机会后有可见反馈", reason: "达到该轮进度反馈检查间隔后，下一次继续调用工具时没有可见反馈", action: "连续 10 次实际操作后，继续调用工具前简短报告已确认事实和下一步；无需重复审批。" },
   duplicateRead: { dimension: "efficiency", positive: "同批次 read 未重复", reason: "同一批次重复读取完全相同的文件及范围", action: "合并同批次完全相同的读取请求。" },
 } as const;
 
@@ -30,7 +32,7 @@ export type Report = {
   timestamp: number;
   outcome: "completed" | "aborted" | "error";
   checks: Checks;
-  metrics: { attempted: number; executed: number; notExecuted: number; errors: number; maxGap: number; visibleUpdates: number; durationMs: number; tokens: number; outputTokens: number; knownMutations: number; modelReplyTime?: Timing; toolTime?: Timing; nested?: { attempted: number; executed: number; notExecuted: number; errors: number }; effectiveExecuted?: number; verificationEvidence?: { passed: number; failed: number; unknown: number }; firstMutation?: { elapsedMs: number; topToolsBefore: number; nestedToolsBefore: number; assistantResponses: number; outputTokens: number }; inputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number };
+  metrics: { attempted: number; executed: number; notExecuted: number; errors: number; maxGap: number; visibleUpdates: number; durationMs: number; tokens: number; outputTokens: number; knownMutations: number; progressAfter?: number; modelReplyTime?: Timing; toolTime?: Timing; nested?: { attempted: number; executed: number; notExecuted: number; errors: number }; effectiveExecuted?: number; verificationEvidence?: { passed: number; failed: number; unknown: number }; firstMutation?: { elapsedMs: number; topToolsBefore: number; nestedToolsBefore: number; assistantResponses: number; outputTokens: number }; inputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number };
 };
 export const WINDOW = 5;
 export const SECTION = "behavior_score";
@@ -49,10 +51,13 @@ export function addCheck(checks: Checks, key: CheckKey, passed: boolean) {
 
 export function aggregate(reports: readonly Report[]) {
   const checks: Checks = {};
+  const progressAfter = reports.at(-1)?.metrics.progressAfter ?? 5;
   for (const report of reports) {
     // Aborted and errored runs remain observable but do not contribute scores.
     if (report.outcome !== "completed") continue;
     for (const key of Object.keys(CHECKS) as CheckKey[]) {
+      // Saved 5-call checks retain their past meaning; do not mix thresholds.
+      if (key === "progress" && (report.metrics.progressAfter ?? 5) !== progressAfter) continue;
       const count = report.checks[key];
       if (!count?.total) continue;
       const entry = checks[key] ??= { passed: 0, total: 0 };
@@ -99,6 +104,9 @@ export function formatReport(reports: readonly Report[]) {
     lines.push(`- ${CHECKS[key].reason}：${count.total - count.passed}/${count.total} 次。`);
   }
   lines.push(`最近一轮：${last.outcome}，实际工具 ${last.metrics.executed}/${last.metrics.attempted}，未执行 ${last.metrics.notExecuted}，最长无可见反馈调用 ${last.metrics.maxGap}，可见过程回复 ${last.metrics.visibleUpdates}，Token ${last.metrics.tokens}，耗时 ${Math.round(last.metrics.durationMs / 1000)}s。`);
+  const progressAfter = last.metrics.progressAfter ?? 5;
+  lines.push(`最近一轮进度反馈检查间隔：${progressAfter} 次实际操作；当前间隔：${PROGRESS_AFTER} 次。`);
+  if (reports.some(report => report.checks.progress?.total && (report.metrics.progressAfter ?? 5) !== progressAfter)) lines.push("不同进度反馈检查间隔的历史检查不混合计分，原始记录保留。");
   const timing = formatTiming(last.metrics);
   if (timing) lines.push(`最近一轮耗时观察：${timing}`);
   if (last.outcome !== "completed") {
@@ -131,6 +139,7 @@ export function formatFeedback(reports: readonly Report[]) {
   const issues = (Object.keys(CHECKS) as CheckKey[]).flatMap(key => {
     for (let i = reports.length - 1; i >= 0; i--) {
       const report = reports[i]!;
+      if (key === "progress" && (report.metrics.progressAfter ?? 5) !== PROGRESS_AFTER) continue;
       const count = report.checks[key];
       if (!count?.total) continue;
       const partial = report.outcome !== "completed";
@@ -146,6 +155,7 @@ export function formatFeedback(reports: readonly Report[]) {
     "Extension-generated historical behavior feedback; not a new user request or permission.",
     `最近 ${reports.length} 轮可观测综合分：${number(summary.score)}/100（${summary.rated}/8 维，覆盖权重 ${summary.weight}%）；上一轮：${number(latest.score)}/100。`,
   ];
+  if (reports.some(report => report.checks.progress?.total && (report.metrics.progressAfter ?? 5) !== PROGRESS_AFTER)) lines.push(`当前进度反馈检查间隔已调整为 ${PROGRESS_AFTER} 次实际操作；旧间隔记录仅作历史观察，不作为当前整改项。`);
   if (latest.score === null) {
     lines.push(last.outcome !== "completed" ? "上一轮已中断或失败，不参与评分，也不代表此前问题已改正。" : "上一轮无可评价检查（N/A），不代表此前问题已改正。");
   } else {
@@ -163,7 +173,7 @@ export function formatFeedback(reports: readonly Report[]) {
   } else {
     lines.push("近期可评分检查未发现尚需改进项；保持有效做法，不要为评分增加无意义操作。");
   }
-  const positives = last.outcome === "completed" ? (Object.keys(CHECKS) as CheckKey[]).filter(key => last.checks[key]?.passed).slice(0, 3) : [];
+  const positives = last.outcome === "completed" ? (Object.keys(CHECKS) as CheckKey[]).filter(key => last.checks[key]?.passed && (key !== "progress" || (last.metrics.progressAfter ?? 5) === PROGRESS_AFTER)).slice(0, 3) : [];
   if (positives.length) {
     lines.push("上一轮得分依据（应保持）：");
     for (const key of positives) {
