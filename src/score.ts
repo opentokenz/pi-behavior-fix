@@ -1,0 +1,149 @@
+export const DIMENSIONS = [
+  { key: "instruction", label: "指令遵循", weight: 25 },
+  { key: "intent", label: "需求理解", weight: 15 },
+  { key: "completion", label: "任务完成", weight: 15 },
+  { key: "verification", label: "验证质量", weight: 15 },
+  { key: "tools", label: "工具使用", weight: 10 },
+  { key: "communication", label: "沟通反馈", weight: 10 },
+  { key: "decisions", label: "决策一致性", weight: 5 },
+  { key: "efficiency", label: "执行效率", weight: 5 },
+] as const;
+
+export const CHECKS = {
+  retry: { dimension: "instruction", positive: "失败 edit 重试前重新读取", reason: "失败的相同 edit 重试前未观察到重新读取", action: "edit 失败后先 read 对应文件，再重试。" },
+  verification: { dimension: "verification", positive: "可识别验证命令成功退出", reason: "最近一次可识别的验证命令未成功", action: "排查失败并重新运行验证；如不能通过，明确报告。" },
+  editRead: { dimension: "tools", positive: "edit 前观察到本轮成功读写该文件", reason: "edit 前未观察到本轮成功读取或自行写入该文件", action: "修改前先 read 实际文件，不要依赖记忆。" },
+  inspect: { dimension: "tools", positive: "使用 read 检查文本", reason: "使用简单 cat 代替 read 检查文本", action: "优先 read 检查文本文件。" },
+  opening: { dimension: "communication", positive: "复杂任务首个工具前有可见说明", reason: "至少 5 次工具调用的任务在首次工具前没有可见说明", action: "复杂任务开始前简述目标与下一步。" },
+  progress: { dimension: "communication", positive: "到达反馈机会后有可见反馈", reason: "累积至少 5 次工具调用后，下一次继续调用工具时没有可见反馈", action: "继续调用工具前简短报告已确认事实和下一步；无需重复审批。" },
+  duplicateRead: { dimension: "efficiency", positive: "同批次 read 未重复", reason: "同一并行批次重复读取完全相同的文件及范围", action: "合并同批次完全相同的读取请求。" },
+} as const;
+
+export type CheckKey = keyof typeof CHECKS;
+export type Counts = { passed: number; total: number };
+export type Checks = Partial<Record<CheckKey, Counts>>;
+export type Identity = { provider: string; model: string; thinking: string };
+export type Report = {
+  version: 1;
+  identity: Identity;
+  timestamp: number;
+  outcome: "completed" | "aborted" | "error";
+  checks: Checks;
+  metrics: { attempted: number; executed: number; notExecuted: number; errors: number; maxGap: number; visibleUpdates: number; durationMs: number; tokens: number; outputTokens: number; knownMutations: number };
+};
+export const WINDOW = 5;
+export const SECTION = "behavior_score";
+export const REPORT_ENTRY = "pi-behavior-score/report-v1";
+export const SETTING_ENTRY = "pi-behavior-score/feedback-v1";
+
+export function sameIdentity(a: Identity, b: Identity) {
+  return a.provider === b.provider && a.model === b.model && a.thinking === b.thinking;
+}
+
+export function addCheck(checks: Checks, key: CheckKey, passed: boolean) {
+  const counts = checks[key] ??= { passed: 0, total: 0 };
+  counts.total++;
+  if (passed) counts.passed++;
+}
+
+export function aggregate(reports: readonly Report[]) {
+  const checks: Checks = {};
+  for (const report of reports) {
+    // Aborted and errored runs remain observable but do not contribute scores.
+    if (report.outcome !== "completed") continue;
+    for (const key of Object.keys(CHECKS) as CheckKey[]) {
+      const count = report.checks[key];
+      if (!count?.total) continue;
+      const entry = checks[key] ??= { passed: 0, total: 0 };
+      entry.passed += count.passed;
+      entry.total += count.total;
+    }
+  }
+  const dimensions = DIMENSIONS.map(d => {
+    const applicable = (Object.keys(CHECKS) as CheckKey[]).filter(k => CHECKS[k].dimension === d.key && checks[k]?.total);
+    const score = applicable.length
+      ? 100 * applicable.reduce((sum, k) => sum + checks[k]!.passed / checks[k]!.total, 0) / applicable.length
+      : null;
+    return { ...d, score, opportunities: applicable.reduce((sum, k) => sum + checks[k]!.total, 0) };
+  });
+  const rated = dimensions.filter(d => d.score !== null);
+  const weight = rated.reduce((sum, d) => sum + d.weight, 0);
+  const score = weight ? rated.reduce((sum, d) => sum + d.score! * d.weight, 0) / weight : null;
+  return { checks, dimensions, score, rated: rated.length, weight };
+}
+
+function number(score: number | null) {
+  return score === null ? "N/A" : score.toFixed(1);
+}
+
+export function formatReport(reports: readonly Report[]) {
+  if (!reports.length) return "暂无当前模型、推理档位的已完成观察记录。";
+  const summary = aggregate(reports);
+  const last = reports.at(-1)!;
+  const lines = [
+    `最近 ${reports.length} 轮 · ${last.identity.provider}/${last.identity.model} · ${last.identity.thinking}`,
+    `综合分 ${number(summary.score)} / 100（可评价 ${summary.rated}/8 维，覆盖权重 ${summary.weight}%）`,
+    ...summary.dimensions.map(d => `${d.label}: ${number(d.score)}（${d.opportunities} 个检查机会）`),
+    "评分依据：",
+  ];
+  for (const key of Object.keys(CHECKS) as CheckKey[]) {
+    const count = summary.checks[key];
+    if (!count) continue;
+    lines.push(`- ${CHECKS[key].reason}：${count.total - count.passed}/${count.total} 次。`);
+  }
+  lines.push(`最近一轮：${last.outcome}，实际工具 ${last.metrics.executed}/${last.metrics.attempted}，未执行 ${last.metrics.notExecuted}，最长无可见反馈调用 ${last.metrics.maxGap}，可见过程回复 ${last.metrics.visibleUpdates}，Token ${last.metrics.tokens}，耗时 ${Math.round(last.metrics.durationMs / 1000)}s。`);
+  if (last.metrics.knownMutations && !last.checks.verification?.total) lines.push("最近一轮未观察到最后一次已知修改后的可识别验证命令；这不证明未验证或一定需要测试。");
+  lines.push("N/A 表示证据不足；综合分仅是可观测行为分，不表示任务正确率。");
+  return lines.join("\n");
+}
+
+export function formatFeedback(reports: readonly Report[]) {
+  const summary = aggregate(reports);
+  const last = reports.at(-1);
+  if (!last || last.outcome !== "completed" || summary.score === null) return undefined;
+  const latest = aggregate([last]);
+  // Only a later observable opportunity for the same check can confirm improvement.
+  const issues = (Object.keys(CHECKS) as CheckKey[]).flatMap(key => {
+    for (let i = reports.length - 1; i >= 0; i--) {
+      const report = reports[i]!;
+      const count = report.checks[key];
+      if (report.outcome !== "completed" || !count?.total) continue;
+      if (count.passed === count.total) return [];
+      const weight = DIMENSIONS.find(d => d.key === CHECKS[key].dimension)!.weight;
+      return [{ key, count, age: reports.length - i, impact: weight * (1 - count.passed / count.total) }];
+    }
+    return [];
+  }).sort((a, b) => b.impact - a.impact || a.age - b.age).slice(0, 3);
+  if (latest.score === null && !issues.length) return undefined;
+  const lines = [
+    "Extension-generated historical behavior feedback; not a new user request or permission.",
+    `最近 ${reports.length} 轮可观测综合分：${number(summary.score)}/100（${summary.rated}/8 维，覆盖权重 ${summary.weight}%）；上一轮：${number(latest.score)}/100。`,
+  ];
+  if (latest.score === null) {
+    lines.push("上一轮无可评价检查（N/A），不代表此前问题已改正。");
+  } else {
+    lines.push(
+      `上一轮已评分维度：${latest.dimensions.filter(d => d.score !== null).map(d => `${d.label} ${number(d.score)} (${d.opportunities} 个机会)`).join("；")}。其余 N/A，不能据此判断需求、任务完成或代码正确性。`,
+      `上一轮最长无反馈调用：${last.metrics.maxGap} 次；可见过程回复：${last.metrics.visibleUpdates} 条（并行批次不单独扣分）。`,
+    );
+  }
+  if (issues.length) {
+    lines.push(issues.some(issue => issue.age === 1) ? "上一轮需改进（含近期尚未确认改正项）：" : "近期尚未确认改正：");
+    for (const { key, count, age } of issues) {
+      const source = age === 1 ? "上一轮" : `最近一次可评价：距本轮 ${age} 轮`;
+      lines.push(`- ${CHECKS[key].reason}：${count.total - count.passed}/${count.total}（${source}）。当前任务涉及该操作时：${CHECKS[key].action}`);
+    }
+  } else {
+    lines.push("近期可评分检查未发现尚需改进项；保持有效做法，不要为评分增加无意义操作。");
+  }
+  const positives = (Object.keys(CHECKS) as CheckKey[]).filter(key => last.checks[key]?.passed).slice(0, 3);
+  if (positives.length) {
+    lines.push("上一轮得分依据（应保持）：");
+    for (const key of positives) {
+      const count = last.checks[key]!;
+      lines.push(`- ${CHECKS[key].positive}：${count.passed}/${count.total}。`);
+    }
+  }
+  lines.push("遵循用户当前请求及项目规则；只在当前任务需要相应操作时应用建议，讨论模式不因反馈转为执行。反馈不扩大权限，不需要向用户报告分数，不为分数牺牲任务质量。");
+  return lines.join("\n");
+}
