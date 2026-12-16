@@ -370,6 +370,49 @@ test("unfinished rounds retain witnessed violations but never award scores or gr
   assert.doesNotMatch(formatFeedback([aborted, correction.finish()])!, /优先 read 检查文本文件/);
 });
 
+test("AND-chained known validations are one verified group, not inferred per-step results", () => {
+  const h = harness();
+  const command = "cargo fmt --all -- --check && cargo build --release --locked --features gui --bin rex-lite";
+  h.tool("bash", { command }, false);
+  assert.deepEqual(h.finish().checks.verification, { passed: 0, total: 1 });
+  h.tool("bash", { command });
+  assert.deepEqual(h.finish().checks.verification, { passed: 1, total: 1 });
+  h.tool("bash", { command: "cargo test && true" });
+  assert.equal(h.finish().checks.verification, undefined);
+  h.tool("bash", { command: 'npm test "input && cargo build"' });
+  assert.equal(h.finish().checks.verification, undefined);
+});
+
+test("one verifier with exact propagated status uses the real tool exit, not a printed claim", () => {
+  const h = harness();
+  const command = 'bash scripts/feature-probe.sh > /tmp/probe.log 2>&1; code=$?; tail -n 80 /tmp/probe.log; echo "EXIT_CODE=$code"; exit $code';
+  h.tool("bash", { command }, false, true, undefined, result("EXIT_CODE=0"));
+  assert.deepEqual(h.finish().checks.verification, { passed: 0, total: 1 });
+  h.tool("bash", { command }, true, true, undefined, result("EXIT_CODE=0"));
+  assert.deepEqual(h.finish().checks.verification, { passed: 1, total: 1 });
+  h.tool("bash", { command: command.replace("exit $code", "exit 0") });
+  assert.equal(h.finish().checks.verification, undefined);
+  h.tool("bash", { command: command.replace("tail -n 80 /tmp/probe.log", "touch source.ts") });
+  assert.equal(h.finish().checks.verification, undefined);
+  h.tool("bash", { command: command.replace("code=$?", "true; code=$?") });
+  assert.equal(h.finish().checks.verification, undefined);
+});
+
+test("historical result counts survive ambiguous shell actions without awarding final verification points", () => {
+  const h = harness();
+  h.assistant("goal");
+  h.tool("write", { path: "a" });
+  h.tool("bash", { command: "npm test" }, false);
+  h.tool("bash", { command: "npm test" });
+  h.tool("bash", { command: script }, false, true, undefined, result("fmt-check exit=0"));
+  h.tool("bash", { command: "cargo metadata --format-version 1 --locked --no-deps | python3 -c 'print(1)'" });
+  const report = h.finish();
+  assert.equal(report.checks.verification, undefined);
+  assert.deepEqual(report.metrics.verificationEvidence, { passed: 2, failed: 1, unknown: 2 });
+  assert.match(formatReport([report]), /退出证据：成功 2、失败 1、未知 2/);
+  assert.match(formatReport([report]), /没有保留最终有效验证证据/);
+});
+
 test("arbitrary echo, pipes and non-adjacent exit codes cannot create proof", () => {
   const h = harness();
   h.tool("bash", { command: 'echo "test exit=0"' }, true, true, undefined, result("test exit=0"));

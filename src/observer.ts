@@ -20,6 +20,7 @@ export class Observer {
   private readonly failedEdits = new Map<string, boolean>();
   private readonly batchReads = new Map<string, { path: string; order: number }>();
   private readonly validations = new Map<string, boolean>();
+  private readonly verificationEvidence = { passed: 0, failed: 0, unknown: 0 };
   private readonly nested = { attempted: 0, executed: 0, notExecuted: 0, errors: 0 };
   private batch = 0;
   private order = 0;
@@ -150,8 +151,16 @@ export class Observer {
         if (!command) {
           this.validations.clear();
           this.batchReads.clear();
-        } else if (passed === undefined) this.validations.delete(digest(command));
-        else this.validations.set(digest(command), passed);
+        } else {
+          // Historical exits remain observable even when later actions invalidate final verification proof.
+          if (passed === undefined) {
+            this.verificationEvidence.unknown++;
+            this.validations.delete(digest(command));
+          } else {
+            this.verificationEvidence[passed ? "passed" : "failed"]++;
+            this.validations.set(digest(command), passed);
+          }
+        }
       }
     } else if (info.name === "bash" && !info.bash?.onlyInspection && !event.isError) {
       // Arbitrary shell commands may mutate files; retain no proof of subsequent verification.
@@ -172,7 +181,7 @@ export class Observer {
       checks,
       metrics: {
         attempted: this.attempted, executed: this.executed, notExecuted: this.notExecuted, errors: this.errors,
-        nested: { ...this.nested }, effectiveExecuted: this.effectiveExecuted, firstMutation: this.firstMutation,
+        nested: { ...this.nested }, effectiveExecuted: this.effectiveExecuted, firstMutation: this.firstMutation, verificationEvidence: { ...this.verificationEvidence },
         maxGap: this.maxGap, visibleUpdates: this.visibleUpdates, durationMs: Date.now() - this.startTime, tokens: this.tokens,
         outputTokens: this.outputTokens, inputTokens: this.inputTokens, cacheReadTokens: this.cacheReadTokens,
         cacheWriteTokens: this.cacheWriteTokens, knownMutations: this.knownMutations,

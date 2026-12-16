@@ -20,7 +20,7 @@ function readOnly(line: string) {
   return isInspection(command) || grep.test(command) || peek.test(command) || gitRead.test(command) || gitHunks.test(command) || gitFiles.test(command) || /^echo '[^'\n]*'$/.test(command);
 }
 
-function statements(command: string): string[] | undefined {
+function statements(command: string, andChain = false): string[] | undefined {
   const parts: string[] = [];
   let quote = "", start = 0;
   for (let i = 0; i < command.length; i++) {
@@ -37,9 +37,19 @@ function statements(command: string): string[] | undefined {
     }
     if (c === "'" || c === '"') { quote = c; continue; }
     // Do not interpret conditionals, here-docs, expansions, or shell comments.
+    if (command.startsWith("&&", i)) {
+      if (!andChain) return undefined;
+      const part = command.slice(start, i).trim();
+      if (!part) return undefined;
+      parts.push(part);
+      start = i + 2;
+      i++;
+      continue;
+    }
     if (c === "`" || c === "#" || "(){}".includes(c) || command.startsWith("<<", i) ||
-      command.startsWith("&&", i) || c === "&") return undefined;
+      (c === "&" && command.slice(i - 2, i + 2) !== "2>&1")) return undefined;
     if (c === ";" || c === "\n") {
+      if (andChain) return undefined;
       const part = command.slice(start, i).trim();
       if (part) parts.push(part);
       start = i + 1;
@@ -48,6 +58,7 @@ function statements(command: string): string[] | undefined {
   if (quote) return undefined;
   const last = command.slice(start).trim();
   if (last) parts.push(last);
+  else if (andChain) return undefined;
   if (parts.some(p => /^(?:if|then|else|elif|fi|for|while|until|case|esac|do|done|function)\b/.test(p))) return undefined;
   return parts;
 }
@@ -108,9 +119,31 @@ function reportedVerification(command: string): Verification | undefined {
   return steps.some(step => step.command) ? { steps } : undefined;
 }
 
+// A single known verifier followed by $? capture, read-only output, and an
+// explicit exit with that same status needs no text marker to prove its result.
+function propagatedVerification(parts: string[] | undefined) {
+  if (!parts || parts.length < 3) return undefined;
+  const command = validationCommand(parts[0]!);
+  const capture = assignment.exec(parts[1]!);
+  if (!command || !capture) return undefined;
+  const status = "$" + capture[1];
+  const last = parts.at(-1);
+  if (last !== "exit " + status && last !== `exit "${status}"`) return undefined;
+  const statusEcho = /^echo "(?:[A-Za-z_][A-Za-z0-9_ -]{0,63}=)?\$([A-Za-z_]\w*)"$/;
+  return parts.slice(2, -1).every(part => readOnly(part) || statusEcho.exec(part)?.[1] === capture[1]) ? command : undefined;
+}
+
+function verificationChain(command: string) {
+  const parts = statements(command, true);
+  if (!parts || parts.length < 2) return undefined;
+  const commands = parts.map(validationCommand);
+  // The aggregate exit status proves the AND-chain outcome, not which step failed.
+  return commands.every(Boolean) ? commands.join(" && ") : undefined;
+}
+
 export function observeBash(command: string): BashEvidence {
   const parts = statements(command);
-  const direct = validationCommand(command);
+  const direct = validationCommand(command) ?? propagatedVerification(parts) ?? verificationChain(command);
   return {
     inspection: !!parts?.some(part => isInspection(part.replace(/\s+\|\|\s+true$/, ""))),
     onlyInspection: !!parts?.length && parts.every(readOnly),

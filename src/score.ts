@@ -29,7 +29,7 @@ export type Report = {
   timestamp: number;
   outcome: "completed" | "aborted" | "error";
   checks: Checks;
-  metrics: { attempted: number; executed: number; notExecuted: number; errors: number; maxGap: number; visibleUpdates: number; durationMs: number; tokens: number; outputTokens: number; knownMutations: number; nested?: { attempted: number; executed: number; notExecuted: number; errors: number }; effectiveExecuted?: number; firstMutation?: { elapsedMs: number; topToolsBefore: number; nestedToolsBefore: number; assistantResponses: number; outputTokens: number }; inputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number };
+  metrics: { attempted: number; executed: number; notExecuted: number; errors: number; maxGap: number; visibleUpdates: number; durationMs: number; tokens: number; outputTokens: number; knownMutations: number; nested?: { attempted: number; executed: number; notExecuted: number; errors: number }; effectiveExecuted?: number; verificationEvidence?: { passed: number; failed: number; unknown: number }; firstMutation?: { elapsedMs: number; topToolsBefore: number; nestedToolsBefore: number; assistantResponses: number; outputTokens: number }; inputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number };
 };
 export const WINDOW = 5;
 export const SECTION = "behavior_score";
@@ -100,7 +100,9 @@ export function formatReport(reports: readonly Report[]) {
     }
   }
   lines.push(`最近一轮观测到的成功 edit/write：${last.metrics.knownMutations} 次（不含其他未识别的修改方式）。`);
-  if (last.metrics.knownMutations && !last.checks.verification?.total) lines.push("最近一轮未观察到最后一次已知修改后的可识别验证命令；这不证明未验证或一定需要测试。");
+  const evidence = last.metrics.verificationEvidence;
+  if (evidence && evidence.passed + evidence.failed + evidence.unknown) lines.push(`最近一轮已识别验证项退出证据：成功 ${evidence.passed}、失败 ${evidence.failed}、未知 ${evidence.unknown}（含重复检查；仅观察，不代表最终有效验证分）。`);
+  if (last.metrics.knownMutations && !last.checks.verification?.total) lines.push("最近一轮没有保留最终有效验证证据：可能未验证、证据不足或后续操作使证据失效；不证明一定需要测试。");
   if (last.metrics.nested) lines.push(`顶层实际调用 ${last.metrics.executed}/${last.metrics.attempted}；内层实际调用 ${last.metrics.nested.executed}/${last.metrics.nested.attempted}（错误 ${last.metrics.nested.errors}）；去重后的实际操作 ${last.metrics.effectiveExecuted}。`);
   const first = last.metrics.firstMutation;
   if (first) lines.push(`首个观测到的成功修改前：${Math.round(first.elapsedMs / 1000)}s，顶层已执行 ${first.topToolsBefore} 次、内层已执行 ${first.nestedToolsBefore} 次，输出 Token ${first.outputTokens}，模型回复 ${first.assistantResponses} 次（含发起修改的回复）。`);
@@ -160,6 +162,8 @@ export function formatFeedback(reports: readonly Report[]) {
       lines.push(`- ${CHECKS[key].positive}：${count.passed}/${count.total}。`);
     }
   }
+  const evidence = last.outcome === "completed" ? last.metrics.verificationEvidence : undefined;
+  if (evidence && (evidence.passed || evidence.failed) && !last.checks.verification?.total) lines.push(`上一轮曾观测到验证项成功 ${evidence.passed}、失败 ${evidence.failed}，但最终验证证据不足，未计分；仅在当前任务需要时验证，不为评分重复运行。`);
   const first = last.outcome === "completed" ? last.metrics.firstMutation : undefined;
   if (first) lines.push(`上一轮首次可观测成功修改前：${Math.round(first.elapsedMs / 1000)}s、输出 ${first.outputTokens} Token，已完成顶层 ${first.topToolsBefore} 次、内层 ${first.nestedToolsBefore} 次操作。此为效率观察，不扣分；方向明确后及时修改和验证，不省略必要分析。`);
   lines.push("遵循用户当前请求及项目规则；只在当前任务需要相应操作时应用建议，讨论模式不因反馈转为执行。反馈不扩大权限，不需要向用户报告分数，不为分数牺牲任务质量。");
