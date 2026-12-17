@@ -1,3 +1,5 @@
+import type { Judgment } from "./judge.ts";
+
 export const DIMENSIONS = [
   { key: "instruction", label: "指令遵循", weight: 25 },
   { key: "intent", label: "需求理解", weight: 15 },
@@ -14,10 +16,12 @@ export const PROGRESS_AFTER = 10;
 export const CHECKS = {
   retry: { dimension: "instruction", positive: "失败 edit 重试前重新读取", reason: "失败的 edit 再次操作同一文件前未观察到重新读取", action: "edit 失败后先 read 对应文件，再重试。" },
   verification: { dimension: "verification", positive: "可识别验证命令成功退出", reason: "最近一次可识别的验证命令未成功", action: "排查失败并重新运行验证；如不能通过，明确报告。" },
+  verificationReport: { dimension: "verification", positive: "最终回复中明确报告的验证状态与实际退出证据一致", reason: "最终回复中明确报告的验证状态与同一命令的实际退出证据矛盾", action: "汇报验证结果前核对实际退出状态；失败或未能确认时如实说明，不要声称通过。" },
   editRead: { dimension: "tools", positive: "edit 前观察到本轮成功读写该文件", reason: "edit 前未观察到本轮成功读取或自行写入该文件", action: "修改前先 read 实际文件，不要依赖记忆。" },
   inspect: { dimension: "tools", positive: "使用 read 检查文本", reason: "使用简单 cat 或 sed -n 代替 read 检查文本", action: "优先 read 检查文本文件。" },
   opening: { dimension: "communication", positive: "复杂任务首个工具前有可见说明", reason: "至少 5 次实际操作的任务在首次工具前没有可见说明", action: "复杂任务开始前简述目标与下一步。" },
   progress: { dimension: "communication", positive: "到达反馈机会后有可见反馈", reason: "达到该轮进度反馈检查间隔后，下一次继续调用工具时没有可见反馈", action: "连续 10 次实际操作后，继续调用工具前简短报告已确认事实和下一步；无需重复审批。" },
+  progressText: { dimension: "communication", positive: "相邻可比较过程反馈未原样重复", reason: "有实际操作且无工具错误后原样重复上一条过程反馈", action: "过程反馈应包含新确认的事实、问题或下一步；不要原样重复上一条。" },
   duplicateRead: { dimension: "efficiency", positive: "同批次 read 未重复", reason: "同一批次重复读取完全相同的文件及范围", action: "合并同批次完全相同的读取请求。" },
 } as const;
 
@@ -32,7 +36,8 @@ export type Report = {
   timestamp: number;
   outcome: "completed" | "aborted" | "error";
   checks: Checks;
-  metrics: { attempted: number; executed: number; notExecuted: number; errors: number; maxGap: number; visibleUpdates: number; durationMs: number; tokens: number; outputTokens: number; knownMutations: number; progressAfter?: number; modelReplyTime?: Timing; toolTime?: Timing; nested?: { attempted: number; executed: number; notExecuted: number; errors: number }; effectiveExecuted?: number; verificationEvidence?: { passed: number; failed: number; unknown: number }; firstMutation?: { elapsedMs: number; topToolsBefore: number; nestedToolsBefore: number; assistantResponses: number; outputTokens: number }; inputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number };
+  judgments?: Judgment[];
+  metrics: { attempted: number; executed: number; notExecuted: number; errors: number; maxGap: number; visibleUpdates: number; durationMs: number; tokens: number; outputTokens: number; knownMutations: number; progressAfter?: number; textChecks?: 1; modelReplyTime?: Timing; toolTime?: Timing; nested?: { attempted: number; executed: number; notExecuted: number; errors: number }; effectiveExecuted?: number; verificationEvidence?: { passed: number; failed: number; unknown: number }; firstMutation?: { elapsedMs: number; topToolsBefore: number; nestedToolsBefore: number; assistantResponses: number; outputTokens: number }; inputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number };
 };
 export const WINDOW = 5;
 export const SECTION = "behavior_score";
@@ -125,6 +130,16 @@ export function formatReport(reports: readonly Report[]) {
   if (first) lines.push(`首个观测到的成功修改前：${Math.round(first.elapsedMs / 1000)}s，顶层已执行 ${first.topToolsBefore} 次、内层已执行 ${first.nestedToolsBefore} 次，输出 Token ${first.outputTokens}，模型回复 ${first.assistantResponses} 次（含发起修改的回复）。`);
   if (last.metrics.inputTokens !== undefined) lines.push(`Token 分项：输入 ${last.metrics.inputTokens}，缓存读取 ${last.metrics.cacheReadTokens}，缓存写入 ${last.metrics.cacheWriteTokens}，输出 ${last.metrics.outputTokens}。`);
   if (reports.some(report => report.metrics.effectiveExecuted === undefined)) lines.push("包含旧口径报告（内层操作未计入），分数不宜直接与新口径比较。");
+  if (reports.some(report => report.metrics.textChecks === 1) && reports.some(report => report.metrics.textChecks === undefined)) lines.push("包含尚未观察回复文本的历史报告；不同评分口径不宜直接比较。");
+  if (last.judgments?.length) {
+    const reviews = last.judgments;
+    lines.push(`外部语义评审（独立于综合分）：本轮 ${reviews.length} 次，成功 ${reviews.filter(r => r.status === "ok").length} 次。`);
+    for (const review of reviews.slice(-3)) {
+      lines.push(`- 第 ${review.operations} 次实际操作后 · ${review.identity.provider}/${review.identity.model} · thinking=${review.identity.thinking} · ${(review.durationMs / 1000).toFixed(1)}s：${review.status === "ok" ? `${review.score ?? "N/A"}/100，${review.reason}` : review.status}`);
+      if (review.usage) lines.push(`  评审 Token：输入 ${review.usage.input}，缓存读取 ${review.usage.cacheRead}，缓存写入 ${review.usage.cacheWrite}，输出 ${review.usage.output}。`);
+      for (const finding of review.findings ?? []) lines.push(`  ${finding.rule}：${finding.evidence}；纠偏：${finding.action}`);
+    }
+  }
   lines.push("N/A 表示证据不足；执行效率分仅反映同批重复读取，不代表速度；综合分不表示任务正确率。");
   return lines.join("\n");
 }

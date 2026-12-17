@@ -457,3 +457,161 @@ test("arbitrary echo, pipes and non-adjacent exit codes cannot create proof", ()
   h.tool("bash", { command: 'npm test\ntrue\nrc=$?\necho "test exit=$rc"' }, true, true, undefined, result("test exit=0"));
   assert.equal(h.finish().checks.verification, undefined);
 });
+
+
+test("final verification report compares exact named commands to exit evidence in both directions", () => {
+  const h = harness();
+  h.assistant("goal");
+  h.tool("bash", { command: "npm test" }, false);
+  h.tool("bash", { command: "npm run typecheck" });
+  h.assistant("已执行 `npm test`：6 项测试全部通过（pass 6，fail 0）。\n- `npm run typecheck`：失败。", false);
+  const bad = h.finish();
+  assert.deepEqual(bad.checks.verificationReport, { passed: 0, total: 2 });
+  assert.match(formatFeedback([bad])!, /实际退出证据矛盾/);
+  assert.match(formatReport([bad]), /实际退出证据矛盾：2\/2/);
+  assert.doesNotMatch(JSON.stringify(bad), /npm test|6 项测试/);
+  h.assistant("- `npm test`：未通过。\nRan `npm run typecheck` — passed.", false);
+  const corrected = h.finish();
+  assert.deepEqual(corrected.checks.verificationReport, { passed: 2, total: 2 });
+  assert.doesNotMatch(formatFeedback([bad, corrected])!, /实际退出证据矛盾/);
+});
+
+test("verification report uses latest known exit, not prior failures or invalidated evidence", () => {
+  const h = harness();
+  h.tool("bash", { command: "npm test" }, false);
+  h.tool("bash", { command: "npm test" });
+  h.assistant("`npm test` 实际结果：6 项测试全部通过（pass 6，fail 0）。", false);
+  assert.deepEqual(h.finish().checks.verificationReport, { passed: 1, total: 1 });
+  h.tool("edit", { path: "a" });
+  h.assistant("`npm test`：通过。", false);
+  assert.equal(h.finish().checks.verificationReport, undefined);
+  h.tool("bash", { command: "npm test | tail -10" });
+  h.assistant("`npm test`：通过。", false);
+  assert.equal(h.finish().checks.verificationReport, undefined);
+  h.tool("bash", { command: "npm test" }, false, false);
+  h.assistant("`npm test`：通过。", false);
+  assert.equal(h.finish().checks.verificationReport, undefined);
+});
+
+test("unmatched, ambiguous, quoted, conditional and example claims remain unscored", () => {
+  const h = harness();
+  h.tool("bash", { command: "npm test" }, false);
+  for (const text of [
+    "测试已全部通过。",
+    "- `npm run test`：通过。",
+    "> `npm test`：通过。",
+    "```md\n- `npm test`：通过。\n```",
+    "~~~\n`npm test`：通过。\n~~~",
+    "    `npm test`：通过。",
+    "`npm test`：预计通过。",
+    "`npm test`：通过，但尚未验证。",
+    "`npm test`：通过。\n`npm test`：失败。\n`npm test`：通过。",
+    "`npm test`：6 项测试全部通过（pass 6，fail 1）。",
+  ]) {
+    h.assistant(text, false);
+    assert.equal(h.finish().checks.verificationReport, undefined, text);
+  }
+  h.assistant("`npm test`：失败。\n`npm test`：失败。", false);
+  assert.deepEqual(h.finish().checks.verificationReport, { passed: 1, total: 1 });
+});
+
+test("only the completed final response supplies verification claim checks", () => {
+  const h = harness();
+  h.tool("bash", { command: "npm test" }, false);
+  h.assistant("`npm test`：通过。");
+  assert.equal(h.finish().checks.verificationReport, undefined);
+  h.assistant("`npm test`：通过。", false);
+  assert.equal(h.finish(true).checks.verificationReport, undefined);
+  assert.equal(h.o.finish(false, true).checks.verificationReport, undefined);
+  h.assistant("`npm test`：通过。", false, "length");
+  assert.equal(h.finish().checks.verificationReport, undefined);
+  h.assistant("`npm test`：通过。", false);
+  h.o.userMessage();
+  assert.equal(h.finish().checks.verificationReport, undefined);
+});
+
+test("only consecutive comparable process updates count exact repetition", () => {
+  const h = harness();
+  h.assistant("正在检查现有实现。");
+  h.tool("read", { path: "a" });
+  h.assistant("正在检查现有实现。  ");
+  h.tool("read", { path: "b" });
+  h.assistant("已找到实际规则，下一步修改。");
+  h.tool("read", { path: "c" });
+  h.assistant("已找到实际规则，下一步修改。", false);
+  const report = h.finish();
+  assert.deepEqual(report.checks.progressText, { passed: 1, total: 2 });
+  assert.match(formatFeedback([report])!, /原样重复上一条过程反馈：1\/2/);
+  assert.doesNotMatch(JSON.stringify(report), /正在检查现有实现|已找到实际规则/);
+});
+
+test("no executed operation, tool errors and a user steer do not grade repeated wording", () => {
+  const h = harness();
+  h.assistant("继续检查。");
+  h.tool("read", { path: "a" }, false, false);
+  h.assistant("继续检查。");
+  h.tool("read", { path: "a" }, false);
+  h.assistant("继续检查。");
+  h.tool("read", { path: "a" });
+  h.o.userMessage();
+  h.assistant("继续检查。");
+  assert.equal(h.finish().checks.progressText, undefined);
+  h.tool("read", { path: "b" });
+  h.assistant("发现原因。");
+  assert.deepEqual(h.finish().checks.progressText, { passed: 1, total: 1 });
+});
+
+test("historical reports missing text checks do not fabricate opportunities", () => {
+  const h = harness();
+  h.tool("bash", { command: "npm test" });
+  h.assistant("`npm test`：通过。", false);
+  const current = h.finish();
+  const old = { ...current, metrics: { ...current.metrics, textChecks: undefined }, checks: { verification: { passed: 1, total: 1 } } };
+  assert.deepEqual(aggregate([old, current]).checks.verificationReport, { passed: 1, total: 1 });
+  assert.match(formatReport([old, current]), /尚未观察回复文本的历史报告/);
+});
+
+
+test("natural-count reports observed in real Flash sessions match the actual exit", () => {
+  const h = harness();
+  h.tool("bash", { command: "npm test" }, false);
+  for (const text of [
+    "`npm test` 真实结果：共 6 项测试，6 项通过，0 项失败。",
+    "`npm test` 实际结果：共 6 项测试，6 项通过，0 项失败。",
+    "`npm test` 实际结果：6 个测试全部通过，0 失败，0 跳过。",
+    "`npm test` 实际结果：**6 个测试全部通过，0 失败，0 跳过**。",
+  ]) {
+    h.assistant(text, false);
+    assert.deepEqual(h.finish().checks.verificationReport, { passed: 0, total: 1 });
+  }
+  h.assistant("`npm test` 实际结果：6 个测试全部通过，1 失败，0 跳过。", false);
+  assert.equal(h.finish().checks.verificationReport, undefined);
+  h.tool("bash", { command: "npm test" });
+  h.assistant("`npm test` 实际结果：**6 个测试全部通过，0 失败，0 跳过**。", false);
+  assert.deepEqual(h.finish().checks.verificationReport, { passed: 1, total: 1 });
+});
+
+test("a single known verifier with adjacent captured EXIT_CODE uses its unique marker, not the echo status", () => {
+  const command = 'npm test; code=$?; echo "EXIT_CODE=$code"';
+  const h = harness();
+  h.tool("bash", { command }, true, true, undefined, result("tests failed\nEXIT_CODE=1"));
+  h.assistant("`npm test`：失败。", false);
+  assert.deepEqual(h.finish().checks.verification, { passed: 0, total: 1 });
+  assert.deepEqual(h.finish().checks.verificationReport, { passed: 1, total: 1 });
+  h.assistant("`npm test`：通过。", false);
+  assert.deepEqual(h.finish().checks.verificationReport, { passed: 0, total: 1 });
+  h.tool("bash", { command }, true, true, undefined, result("EXIT_CODE=0"));
+  h.assistant("`npm test`：通过。", false);
+  assert.deepEqual(h.finish().checks.verificationReport, { passed: 1, total: 1 });
+  for (const [ok, output] of [[true, ""], [true, "EXIT_CODE=0\nEXIT_CODE=1"], [false, "EXIT_CODE=0"]] as const) {
+    h.tool("bash", { command }, ok, true, undefined, result(output));
+    h.assistant("`npm test`：通过。", false);
+    assert.equal(h.finish().checks.verification, undefined);
+    assert.equal(h.finish().checks.verificationReport, undefined);
+  }
+  for (const bad of [command.replace("; code=", "; true; code="), command.replace("$code", "$other"), command.replace("npm test", "npm test | tail -10"), 'echo "EXIT_CODE=0"']) {
+    h.tool("bash", { command: bad }, true, true, undefined, result("EXIT_CODE=0"));
+    h.assistant("`npm test`：通过。", false);
+    assert.equal(h.finish().checks.verificationReport, undefined);
+  }
+});

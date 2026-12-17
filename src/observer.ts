@@ -2,13 +2,14 @@ import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { observeBash, verificationResults, type BashEvidence } from "./bash-evidence.ts";
+import { verificationClaims } from "./reply-evidence.ts";
 import { addCheck, PROGRESS_AFTER, type Checks, type Identity, type Report } from "./score.ts";
 
 type ToolStart = { toolCallId: string; toolName: string; args: unknown; parentToolCallId?: string };
 type ToolEnd = { toolCallId: string; toolName: string; isError: boolean; durationMs?: number; parentToolCallId?: string; result?: unknown };
 type FirstMutation = NonNullable<Report["metrics"]["firstMutation"]>;
 type Timing = NonNullable<Report["metrics"]["modelReplyTime"]>;
-type Pending = { name: string; builtin: boolean; parent?: string; hasExecutedChild?: boolean; path?: string; signature?: string; seen?: boolean; retry?: boolean; bash?: BashEvidence; batch: number; order: number; before: FirstMutation };
+type Pending = { name: string; builtin: boolean; parent?: string; hasExecutedChild?: boolean; operationSignature: string; path?: string; signature?: string; seen?: boolean; retry?: boolean; bash?: BashEvidence; batch: number; order: number; before: FirstMutation };
 type Assistant = { role: "assistant"; content: readonly { type: string; text?: string }[]; stopReason?: string; durationMs?: number; usage?: { totalTokens?: number; output?: number; input?: number; cacheRead?: number; cacheWrite?: number } };
 
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value) ?? "").digest("hex");
@@ -51,6 +52,8 @@ export class Observer {
   private knownMutations = 0;
   private firstMutation?: FirstMutation;
   private lastStop?: string;
+  private previousProgress?: { hash: string; errors: number };
+  private finalClaimChecks: boolean[] = [];
 
   readonly identity: Identity;
   private readonly cwd: string;
@@ -62,14 +65,37 @@ export class Observer {
     this.builtins = builtins;
   }
 
+  userMessage() {
+    this.previousProgress = undefined;
+    this.finalClaimChecks = [];
+  }
+
   assistant(message: Assistant) {
-    const visible = message.content.some(c => c.type === "text" && c.text?.trim());
+    const text = message.content.filter(c => c.type === "text").map(c => c.text ?? "").join("\n");
+    const visible = Boolean(text.trim());
     const continuing = message.content.some(c => c.type === "toolCall");
+    this.finalClaimChecks = [];
     if (continuing && this.gap >= PROGRESS_AFTER) addCheck(this.checks, "progress", visible);
     if (visible) {
+      if (continuing) {
+        const current = { hash: digest(text.trim()), errors: this.errors + this.nested.errors };
+        // A retry after a failed operation or a new user message need not change its wording.
+        if (this.previousProgress && this.gap > 0 && current.errors === this.previousProgress.errors) {
+          addCheck(this.checks, "progressText", current.hash !== this.previousProgress.hash);
+        }
+        this.previousProgress = current;
+        this.visibleUpdates++;
+      } else {
+        this.previousProgress = undefined;
+        if (message.stopReason === "stop" && this.validations.size) {
+          for (const [command, claimed] of verificationClaims(text)) {
+            const actual = this.validations.get(digest(command));
+            if (claimed !== undefined && actual !== undefined) this.finalClaimChecks.push(claimed === actual);
+          }
+        }
+      }
       this.gap = 0;
       this.sawVisible = true;
-      if (continuing) this.visibleUpdates++;
     }
     this.batch++;
     this.batchReads.clear();
@@ -88,7 +114,7 @@ export class Observer {
     if (parent) this.nested.attempted++;
     else this.attempted++;
     const builtin = this.builtins.has(event.toolName);
-    const info: Pending = { name: event.toolName, builtin, parent, batch: this.batch, order: ++this.order, before };
+    const info: Pending = { name: event.toolName, builtin, parent, operationSignature: digest({ tool: event.toolName, args: event.args }), batch: this.batch, order: ++this.order, before };
     if (builtin && event.args && typeof event.args === "object") {
       const args = event.args as Record<string, unknown>;
       if (typeof args.path === "string" && ["read", "edit", "write"].includes(info.name)) {
@@ -105,7 +131,7 @@ export class Observer {
     this.pending.set(event.toolCallId, info);
   }
 
-  toolEnd(event: ToolEnd) {
+  toolEnd(event: ToolEnd): string | undefined {
     const info = this.pending.get(event.toolCallId);
     if (!info) return;
     this.pending.delete(event.toolCallId);
@@ -126,12 +152,13 @@ export class Observer {
       if (event.isError) this.errors++;
     }
     // Count real operations once, not both the codemode container and its children.
-    if (!info.hasExecutedChild) {
+    const countedOperation = !info.hasExecutedChild;
+    if (countedOperation) {
       this.effectiveExecuted++;
       this.firstToolVisible ??= this.sawVisible;
       this.maxGap = Math.max(this.maxGap, ++this.gap);
     }
-    if (!info.builtin) return;
+    if (!info.builtin) return countedOperation ? info.operationSignature : undefined;
 
     if (info.name === "read" && info.path && info.signature && !event.isError) {
       this.known.add(info.path);
@@ -178,23 +205,40 @@ export class Observer {
       this.validations.clear();
       this.batchReads.clear();
     }
+    return countedOperation ? info.operationSignature : undefined;
+  }
+
+  get actualOperations() { return this.effectiveExecuted; }
+
+  observedChecks(): Checks {
+    const checks: Checks = Object.fromEntries(Object.entries(this.checks).map(([key, count]) => [key, { ...count }]));
+    if (this.effectiveExecuted >= 5) addCheck(checks, "opening", Boolean(this.firstToolVisible));
+    return checks;
+  }
+
+  judgeChecks(): Checks {
+    const checks = this.observedChecks();
+    const { passed, failed } = this.verificationEvidence;
+    if (passed + failed) checks.verification = { passed, total: passed + failed };
+    return checks;
   }
 
   finish(aborted: boolean, errored = false): Report {
-    const checks: Checks = Object.fromEntries(Object.entries(this.checks).map(([key, count]) => [key, { ...count }]));
-    if (this.effectiveExecuted >= 5) addCheck(checks, "opening", Boolean(this.firstToolVisible));
+    const outcome = aborted || this.lastStop === "aborted" ? "aborted" : errored || this.lastStop === "error" ? "error" : "completed";
+    const checks = this.observedChecks();
+    if (outcome === "completed") for (const matches of this.finalClaimChecks) addCheck(checks, "verificationReport", matches);
     for (const success of this.validations.values()) addCheck(checks, "verification", success);
     return {
       version: 1,
       identity: this.identity,
       timestamp: Date.now(),
-      outcome: aborted || this.lastStop === "aborted" ? "aborted" : errored || this.lastStop === "error" ? "error" : "completed",
+      outcome,
       checks,
       metrics: {
         attempted: this.attempted, executed: this.executed, notExecuted: this.notExecuted, errors: this.errors,
         nested: { ...this.nested }, effectiveExecuted: this.effectiveExecuted, firstMutation: this.firstMutation, verificationEvidence: { ...this.verificationEvidence },
         maxGap: this.maxGap, visibleUpdates: this.visibleUpdates, durationMs: Date.now() - this.startTime, tokens: this.tokens,
-        modelReplyTime: { ...this.modelReplyTime }, toolTime: { ...this.toolTime }, progressAfter: PROGRESS_AFTER,
+        modelReplyTime: { ...this.modelReplyTime }, toolTime: { ...this.toolTime }, progressAfter: PROGRESS_AFTER, textChecks: 1,
         outputTokens: this.outputTokens, inputTokens: this.inputTokens, cacheReadTokens: this.cacheReadTokens,
         cacheWriteTokens: this.cacheWriteTokens, knownMutations: this.knownMutations,
       },

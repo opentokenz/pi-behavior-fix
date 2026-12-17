@@ -73,8 +73,8 @@ function validationCommand(line: string) {
   return undefined;
 }
 
-type Step = { command?: string; label: string };
-type Verification = { direct: string } | { steps: Step[] };
+type Step = { command?: string; prefix: string };
+type Verification = { direct: string } | { steps: Step[]; requireSuccess?: boolean };
 export type BashEvidence = { inspection: boolean; onlyInspection: boolean; verification?: Verification };
 
 // The explicit-status form binds each marker to the immediately preceding
@@ -97,7 +97,7 @@ function reportedVerification(command: string): Verification | undefined {
       if (!capture || !marker || capture[1] !== marker[2] || labels.has(marker[1]!)) return undefined;
       variable = capture[1]!;
       labels.add(marker[1]!);
-      steps.push({ command: validated, label: marker[1]! });
+      steps.push({ command: validated, prefix: marker[1]! + " exit=" });
       i += 2;
       continue;
     }
@@ -133,6 +133,18 @@ function propagatedVerification(parts: string[] | undefined) {
   return parts.slice(2, -1).every(part => readOnly(part) || statusEcho.exec(part)?.[1] === capture[1]) ? command : undefined;
 }
 
+// A single verifier with an immediately captured and uniquely printed exit code.
+function reportedSingleVerification(parts: string[] | undefined): Verification | undefined {
+  if (parts?.length !== 3) return undefined;
+  const command = validationCommand(parts[0]!);
+  const capture = assignment.exec(parts[1]!);
+  const marker = /^echo "EXIT_CODE=\$([A-Za-z_]\w*)"$/.exec(parts[2]!);
+  if (command && capture && capture[1] === marker?.[1]) {
+    return { steps: [{ command, prefix: "EXIT_CODE=" }], requireSuccess: true };
+  }
+  return undefined;
+}
+
 function verificationChain(command: string) {
   const parts = statements(command, true);
   if (!parts || parts.length < 2) return undefined;
@@ -147,7 +159,7 @@ export function observeBash(command: string): BashEvidence {
   return {
     inspection: !!parts?.some(part => isInspection(part.replace(/\s+\|\|\s+true$/, ""))),
     onlyInspection: !!parts?.length && parts.every(readOnly),
-    verification: direct ? { direct } : reportedVerification(command),
+    verification: direct ? { direct } : reportedSingleVerification(parts) ?? reportedVerification(command),
   };
 }
 
@@ -158,9 +170,9 @@ export function verificationResults(plan: Verification, result: unknown, isError
     ? content.filter(block => block?.type === "text" && typeof block.text === "string").map(block => block.text).join("\n")
     : "";
   const lines = text.split(/\r?\n/);
-  return plan.steps.map(({ command, label }) => {
+  return plan.steps.map(({ command, prefix }) => {
     if (!command) return {}; // a known formatter may modify source
-    const prefix = label + " exit=";
+    if (plan.requireSuccess && isError) return { command };
     const matches = lines.filter(line => line.startsWith(prefix));
     const status = matches.length === 1 ? matches[0]!.slice(prefix.length) : "";
     return { command, passed: /^\d{1,3}$/.test(status) && Number(status) <= 255 ? Number(status) === 0 : undefined };
