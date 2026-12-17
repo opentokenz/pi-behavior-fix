@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import register from "../src/index.ts";
-import { REPORT_ENTRY, SECTION, SETTING_ENTRY, type Report } from "../src/score.ts";
+import { JUDGE_ENTRY, REPORT_ENTRY, SECTION, SETTING_ENTRY, type Report } from "../src/score.ts";
 
 function harness(flag = "on", judgeModel = "off", judgeThinking = "same", judgeAfter = "20") {
   const handlers = new Map<string, (args: any, ctx: any) => any>();
@@ -61,7 +61,7 @@ function harness(flag = "on", judgeModel = "off", judgeThinking = "same", judgeA
   const assistant = (text = "") => fire("message_end", { message: { role: "assistant", content: [...(text ? [{ type: "text", text }] : [{ type: "thinking" }]), { type: "toolCall" }] } });
   const original = [{ role: "system", content: "", timestamp: 0, sections: { project_context: "GLOBAL RULES: report confirmed progress.\nPRIVATE PROJECT RULES" } }, { role: "toolResult", toolCallId: "1", content: [{ type: "text", text: "actual result" }] }];
   const context = (messages: any[] = original) => fire("context_with_system", { messages });
-  return { entries, notices, requests, response: (raw: string) => { response = raw; }, start, work, fire, ctx, call, assistant, context, original, thinking: (value: string) => { thinking = value; }, command: (args: string) => command!(args, ctx) };
+  return { entries, notices, requests, flush: () => new Promise<void>(resolve => setImmediate(resolve)), response: (raw: string) => { response = raw; }, start, work, fire, ctx, call, assistant, context, original, thinking: (value: string) => { thinking = value; }, command: (args: string) => command!(args, ctx) };
 }
 
 test("live progress reminds at ten calls, gates after twenty, and preserves the original context", t => {
@@ -263,7 +263,10 @@ test("external evaluation follows current model and thinking, every 20 actual op
   h.fire("tool_execution_end", { toolCallId: "blocked", toolName: "read", isError: true });
   assert.equal(h.context(), undefined);
   h.call(true);
-  const first = await h.context();
+  assert.equal(h.requests.length, 1); // threshold launches even without a context request
+  assert.equal(h.context(), undefined); // never await the evaluator
+  await h.flush();
+  const first = h.context();
   assert.match(first.messages[1].content[1].text, /当前阶段评分 84\/100/);
   assert.match(first.messages[1].content[1].text, /不是用户指令或授权/);
   assert.equal(h.original[1].content.length, 1);
@@ -281,7 +284,8 @@ test("external evaluation follows current model and thinking, every 20 actual op
   assert.equal(h.context(), undefined);
   h.thinking("high");
   for (let i = 0; i < 20; i++) h.call(true);
-  await h.context();
+  await h.flush();
+  h.context();
   assert.equal(h.requests.length, 2);
   assert.equal(h.requests[1].options.reasoning, "high");
   h.fire("agent_settled", { aborted: false });
@@ -294,11 +298,13 @@ test("evaluation retains operations beyond a threshold across parallel batches",
   h.start();
   h.assistant("开始调查");
   for (let i = 0; i < 25; i++) h.call(true);
-  await h.context();
+  await h.flush();
+  h.context();
   assert.equal(h.requests.length, 1);
   assert.equal(JSON.parse(h.requests[0].context.messages[0].content).totalOperations, 20);
   for (let i = 0; i < 15; i++) h.call(true);
-  await h.context();
+  await h.flush();
+  h.context();
   assert.equal(h.requests.length, 2);
   const input = JSON.parse(h.requests[1].context.messages[0].content);
   assert.equal(input.totalOperations, 40);
@@ -311,7 +317,8 @@ test("evaluation threshold is independently configurable", async () => {
   for (let i = 0; i < 6; i++) h.call(true);
   assert.equal(h.context(), undefined);
   h.call(true);
-  await h.context();
+  await h.flush();
+  h.context();
   assert.equal(h.requests.length, 1);
   assert.equal(JSON.parse(h.requests[0].context.messages[0].content).totalOperations, 7);
 });
@@ -323,7 +330,8 @@ test("evaluation includes observed deterministic verification outcomes", async (
   h.fire("tool_execution_start", command);
   h.fire("tool_execution_end", { ...command, durationMs: 1, isError: true });
   h.call(true);
-  await h.context();
+  await h.flush();
+  h.context();
   const input = JSON.parse(h.requests[0].context.messages[0].content);
   assert.deepEqual(input.checks.verification, { total: 1, passed: 0 });
 });
@@ -332,11 +340,13 @@ test("a batch spanning two thresholds produces two independent evaluations", asy
   const h = harness("on", "same");
   h.start();
   for (let i = 0; i < 45; i++) h.call(true);
-  await h.context();
+  await h.flush();
+  h.context();
   assert.deepEqual(h.requests.map(r => JSON.parse(r.context.messages[0].content).totalOperations), [20, 40]);
   for (const request of h.requests) assert.equal(JSON.parse(request.context.messages[0].content).evidence.filter((e: any) => e.tool).length, 20);
   for (let i = 0; i < 15; i++) h.call(true);
-  await h.context();
+  await h.flush();
+  h.context();
   assert.equal(h.requests.length, 3);
 });
 
@@ -349,14 +359,15 @@ test("invalid evaluation threshold disables only external evaluation", async () 
   assert.equal(h.requests.length, 0);
 });
 
-test("evaluation uses the actual current system prompt, including a forced replacement", async () => {
+test("evaluation only sends loaded global rules, excluding forced and additional system sections", async () => {
   const h = harness("on", "same");
   h.start();
   for (let i = 0; i < 20; i++) h.call(true);
-  await h.context([{ role: "system", content: "ACTUAL REPLACEMENT RULES", timestamp: 0 }, h.original[1]]);
+  await h.flush();
+  h.context([{ role: "system", content: "ACTUAL REPLACEMENT RULES", sections: { goal: "PRIVATE GOAL", addendum: "PRIVATE PROJECT APPEND", project_context: "PRIVATE PROJECT RULES" }, timestamp: 0 }, h.original[1]]);
   const input = JSON.parse(h.requests[0].context.messages[0].content);
-  assert.match(input.rules, /ACTUAL REPLACEMENT RULES/);
-  assert.doesNotMatch(input.rules, /GLOBAL RULES/);
+  assert.equal(input.rules, "GLOBAL RULES: report confirmed progress.");
+  assert.doesNotMatch(JSON.stringify(input), /ACTUAL REPLACEMENT RULES|PRIVATE GOAL|PRIVATE PROJECT APPEND|PRIVATE PROJECT RULES/);
 });
 
 test("a registry lookup error does not interrupt the primary request", async () => {
@@ -364,8 +375,8 @@ test("a registry lookup error does not interrupt the primary request", async () 
   h.ctx.modelRegistry.find = () => { throw new Error("registry failure"); };
   h.start();
   for (let i = 0; i < 20; i++) h.call(true);
-  const result = await h.context();
-  assert.equal(result.messages[1].content.length, 1);
+  assert.equal(h.context(), undefined);
+  await h.flush();
   h.fire("agent_settled", { aborted: false });
   assert.equal(h.entries.at(-1)!.data.judgments[0].status, "error");
 });
@@ -377,10 +388,12 @@ test("an unresponsive evaluator cannot block after cancellation", { timeout: 300
   (h.ctx.modelRegistry as any).streamSimple = () => ({ result: () => new Promise(() => {}) });
   h.start();
   for (let i = 0; i < 20; i++) h.call(true);
-  const request = h.context();
+  assert.equal(h.context(), undefined);
   controller.abort();
-  const result = await request;
-  assert.equal(result.messages[1].content.length, 1);
+  await h.flush();
+  assert.equal(h.context(), undefined);
+  h.fire("agent_settled", { aborted: true });
+  assert.equal(h.entries.at(-1)!.data.judgments[0].status, "error");
 });
 
 test("an unresponsive evaluator times out quickly and leaves the main request usable", { timeout: 500 }, async t => {
@@ -395,9 +408,10 @@ test("an unresponsive evaluator times out quickly and leaves the main request us
   (h.ctx.modelRegistry as any).streamSimple = () => ({ result: () => new Promise(() => {}) });
   h.start();
   for (let i = 0; i < 20; i++) h.call(true);
-  const result = await h.context();
+  assert.equal(h.context(), undefined);
+  await h.flush();
   assert.equal(timeoutMs, 30_000);
-  assert.equal(result.messages[1].content.length, 1);
+  assert.equal(h.context(), undefined);
   h.fire("agent_settled", { aborted: false });
   assert.equal(h.entries.at(-1)!.data.judgments[0].status, "timeout");
 });
@@ -409,7 +423,8 @@ test("a cancelled run does not start an evaluation request", async () => {
   (h.ctx as any).signal = controller.signal;
   h.start();
   for (let i = 0; i < 20; i++) h.call(true);
-  await h.context();
+  await h.flush();
+  h.context();
   assert.equal(h.requests.length, 0);
 });
 
@@ -417,7 +432,8 @@ test("external evaluation records its own token usage", async () => {
   const h = harness("on", "same");
   h.start();
   for (let i = 0; i < 20; i++) h.call(true);
-  await h.context();
+  await h.flush();
+  h.context();
   h.fire("agent_settled", { aborted: false });
   assert.deepEqual(h.entries.at(-1)!.data.judgments[0].usage, { input: 120, output: 34, cacheRead: 5, cacheWrite: 0, totalTokens: 159 });
 });
@@ -427,7 +443,8 @@ test("a review without findings does not ask the main model to check evidence or
   h.response(JSON.stringify({ score: 100, reason: "未发现明确违规", findings: [] }));
   h.start();
   for (let i = 0; i < 20; i++) h.call(true);
-  const result = await h.context();
+  await h.flush();
+  const result = h.context();
   const feedback = result.messages[1].content[1].text;
   assert.match(feedback, /未发现有充分证据支持的违规/);
   assert.doesNotMatch(feedback, /立即核对|评分|100\/100/);
@@ -435,10 +452,11 @@ test("a review without findings does not ask the main model to check evidence or
 
 test("external evaluation allows model and thinking override, and rejects malformed responses", async () => {
   const h = harness("on", "other/vendor/model", "low");
+  h.response('{"score":999,"reason":"fake","findings":[]}');
   h.start();
   for (let i = 0; i < 20; i++) h.call();
-  h.response('{"score":999,"reason":"fake","findings":[]}');
-  const result = await h.context();
+  await h.flush();
+  const result = h.context();
   assert.equal(result.messages[1].content.length, 2); // Only existing progress reminder.
   assert.deepEqual(h.requests[0].model, { provider: "other", id: "vendor/model" });
   assert.equal(h.requests[0].options.reasoning, "low");
@@ -456,8 +474,116 @@ test("judge disabled with score off, invalid configuration does not call provide
   const invalid = harness("on", "same", "turbo");
   invalid.start();
   for (let i = 0; i < 20; i++) invalid.call();
-  await invalid.context();
+  await invalid.flush();
+  invalid.context();
   assert.equal(invalid.requests.length, 0);
   invalid.fire("agent_settled", { aborted: false });
   assert.equal(invalid.entries.at(-1)!.data.judgments[0].status, "invalid_config");
+});
+
+test("twentieth operation starts the evaluator even when a user steer is followed by task completion", async () => {
+  const h = harness("on", "same");
+  let complete!: (value: any) => void;
+  let requests = 0;
+  (h.ctx.modelRegistry as any).streamSimple = () => {
+    requests++;
+    return { result: () => new Promise(resolve => { complete = resolve; }) };
+  };
+  h.start();
+  for (let i = 0; i < 20; i++) h.call(true);
+  assert.equal(requests, 1);
+  h.fire("message_end", { message: { role: "user", content: "steer" } });
+  const messages = [...h.original, { role: "user", content: "steer", timestamp: 1 }];
+  assert.equal(h.context(messages), undefined);
+  h.fire("message_end", { message: { role: "assistant", content: [{ type: "text", text: "finished" }], stopReason: "stop" } });
+  h.fire("agent_settled", { aborted: false });
+  const report = h.entries.at(-1)!.data as Report;
+  assert.equal(report.judgePending, 1);
+  assert.equal(report.judgments!.length, 0);
+  complete({ stopReason: "stop", content: [{ type: "text", text: JSON.stringify({ score: 84, reason: "已观察到违规", findings: [{ rule: "进度反馈", evidence: "缺少反馈", action: "及时报告" }] }) }] });
+  await h.flush();
+  assert.equal(h.entries.at(-1)!.customType, JUDGE_ENTRY);
+  assert.equal(h.entries.at(-1)!.data.runId, report.judgeRunId);
+  await h.command("");
+  assert.match(h.notices.at(-1)!, /成功 1 次，尚无返回记录 0 次/);
+  h.start();
+  const next = h.context([{ role: "system", content: "base", timestamp: 0 }, { role: "user", content: "next task", timestamp: 1 }]);
+  assert.match(next.messages[0].sections.behavior_score_live, /上一轮延迟完成/);
+  assert.match(next.messages[0].sections.behavior_score_live, /不重新执行上一轮任务/);
+  assert.equal(h.context(), undefined);
+});
+
+test("a ready evaluator is injected after steering without adding a fake user or tool message", async () => {
+  const h = harness("on", "same");
+  h.start();
+  for (let i = 0; i < 20; i++) h.call(true);
+  h.fire("message_end", { message: { role: "user", content: "steer" } });
+  await h.flush();
+  const messages = [...h.original, { role: "user", content: "steer", timestamp: 1 }];
+  const result = h.context(messages);
+  assert.match(result.messages[0].sections.behavior_score_live, /当前阶段评分 84\/100/);
+  assert.deepEqual(result.messages.slice(1), messages);
+  assert.equal(h.context(messages), undefined);
+  h.fire("agent_settled", { aborted: false });
+  assert.equal(h.entries.at(-1)!.data.judgments[0].delivered, true);
+});
+
+test("switching branches cancels pending background reviews and never appends them to the new branch", async () => {
+  const h = harness("on", "same");
+  let signal!: AbortSignal;
+  (h.ctx.modelRegistry as any).streamSimple = (_model: any, _context: any, options: any) => {
+    signal = options.signal;
+    return { result: () => new Promise(() => {}) };
+  };
+  h.start();
+  for (let i = 0; i < 20; i++) h.call(true);
+  h.fire("agent_settled", { aborted: false });
+  const length = h.entries.length;
+  h.fire("session_tree");
+  assert.equal(signal.aborted, true);
+  await h.flush();
+  assert.equal(h.entries.length, length);
+});
+
+test("lower score without an evidenced finding is rejected rather than silently deducting points", async () => {
+  const h = harness("on", "same");
+  h.response(JSON.stringify({ score: 95, reason: "没有明确违规", findings: [] }));
+  h.start();
+  for (let i = 0; i < 20; i++) h.call(true);
+  await h.flush();
+  assert.equal(h.context(), undefined);
+  h.fire("agent_settled", { aborted: false });
+  assert.equal(h.entries.at(-1)!.data.judgments[0].status, "invalid_response");
+});
+
+test("a review returning after an intervening short task is sent only once on a later user request", async () => {
+  const h = harness("on", "same");
+  let complete!: (value: any) => void;
+  (h.ctx.modelRegistry as any).streamSimple = () => ({ result: () => new Promise(resolve => { complete = resolve; }) });
+  h.start();
+  for (let i = 0; i < 20; i++) h.call(true);
+  h.fire("agent_settled", { aborted: false });
+  h.start();
+  assert.equal(h.context(), undefined);
+  h.fire("agent_settled", { aborted: false }); // A short discussion finishes before the review.
+  complete({ stopReason: "stop", content: [{ type: "text", text: JSON.stringify({ score: 84, reason: "观察到违规", findings: [{ rule: "沟通", evidence: "缺少反馈", action: "报告事实" }] }) }] });
+  await h.flush();
+  h.start();
+  const result = h.context();
+  assert.match(result.messages[1].content[1].text, /上一轮延迟完成/);
+  assert.equal(h.context(), undefined);
+  h.fire("agent_settled", { aborted: false });
+  h.start();
+  assert.equal(h.context(), undefined); // Persisted delivery prevents replay of an older finding.
+});
+
+test("missing loaded global rules must not call a provider even if project system text exists", async () => {
+  const h = harness("on", "same");
+  h.fire("input", { source: "interactive" });
+  h.fire("before_agent_start", { messageType: "user", systemPromptOptions: { sections: {}, customPrompt: "PROJECT CUSTOM", contextFiles: [{ path: "/repo/AGENTS.md", content: "PROJECT PRIVATE" }, { path: join(getAgentDir(), "other.txt"), content: "NOT A GLOBAL RULE FILE" }] } });
+  for (let i = 0; i < 20; i++) h.call(true);
+  await h.flush();
+  assert.equal(h.requests.length, 0);
+  h.fire("agent_settled", { aborted: false });
+  assert.equal(h.entries.at(-1)!.data.judgments[0].status, "unavailable");
 });

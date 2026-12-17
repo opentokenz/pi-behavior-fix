@@ -42,10 +42,14 @@ export type Report = {
   outcome: "completed" | "aborted" | "error";
   checks: Checks;
   judgments?: Judgment[];
+  judgeRunId?: string;
+  judgePending?: number;
   metrics: { attempted: number; executed: number; notExecuted: number; errors: number; maxGap: number; visibleUpdates: number; durationMs: number; tokens: number; outputTokens: number; knownMutations: number; progressAfter?: number; textChecks?: 1; modelReplyTime?: Timing; toolTime?: Timing; nested?: { attempted: number; executed: number; notExecuted: number; errors: number }; effectiveExecuted?: number; verificationEvidence?: { passed: number; failed: number; unknown: number }; firstMutation?: { elapsedMs: number; topToolsBefore: number; nestedToolsBefore: number; assistantResponses: number; outputTokens: number }; inputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number };
 };
 export const SECTION = "behavior_score";
 export const REPORT_ENTRY = "pi-behavior-score/report-v1";
+export const JUDGE_ENTRY = "pi-behavior-score/late-judgment-v1";
+export const JUDGE_DELIVERY_ENTRY = "pi-behavior-score/judgment-delivery-v1";
 export const SETTING_ENTRY = "pi-behavior-score/feedback-v1";
 
 export function sameIdentity(a: Identity, b: Identity) {
@@ -135,9 +139,12 @@ export function formatReport(reports: readonly Report[]) {
   if (last.metrics.inputTokens !== undefined) lines.push(`Token 分项：输入 ${last.metrics.inputTokens}，缓存读取 ${last.metrics.cacheReadTokens}，缓存写入 ${last.metrics.cacheWriteTokens}，输出 ${last.metrics.outputTokens}。`);
   if (reports.some(report => report.metrics.effectiveExecuted === undefined)) lines.push("包含旧口径报告（内层操作未计入），分数不宜直接与新口径比较。");
   if (reports.some(report => report.metrics.textChecks === 1) && reports.some(report => report.metrics.textChecks === undefined)) lines.push("包含尚未观察回复文本的历史报告；不同评分口径不宜直接比较。");
-  if (last.judgments?.length) {
-    const reviews = last.judgments;
-    lines.push(`外部语义评审（独立于综合分）：本轮 ${reviews.length} 次，成功 ${reviews.filter(r => r.status === "ok").length} 次。`);
+  const reviewed = reports.filter(report => report.judgments?.length || report.judgePending).at(-1);
+  if (reviewed) {
+    const reviews = reviewed.judgments ?? [];
+    const pending = reviewed.judgePending ?? 0;
+    const source = reviewed === last ? "本轮" : `最近有评审的任务（距本轮 ${reports.length - 1 - reports.indexOf(reviewed)} 轮）`;
+    lines.push(`外部语义评审（独立于综合分）：${source} ${reviews.length + pending} 次，成功 ${reviews.filter(r => r.status === "ok").length} 次，尚无返回记录 ${pending} 次。`);
     for (const review of reviews.slice(-MAX_FEEDBACK_ITEMS)) {
       lines.push(`- 第 ${review.operations} 次实际操作后 · ${review.identity.provider}/${review.identity.model} · thinking=${review.identity.thinking} · ${(review.durationMs / 1000).toFixed(1)}s：${review.status === "ok" ? `${review.score ?? "N/A"}/${SCORE_MAX}，${review.reason}` : review.status}`);
       if (review.usage) lines.push(`  评审 Token：输入 ${review.usage.input}，缓存读取 ${review.usage.cacheRead}，缓存写入 ${review.usage.cacheWrite}，输出 ${review.usage.output}。`);

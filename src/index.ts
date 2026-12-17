@@ -1,14 +1,20 @@
-import { dirname, resolve } from "node:path";
-import { getCurrentSystemPrompt } from "@earendil-works/pi-ai";
+import { randomUUID } from "node:crypto";
+import { basename, dirname, resolve } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { evaluate, formatJudgment, JudgeWindow, JUDGE_AFTER, type Judgment } from "./judge.ts";
 import { Observer } from "./observer.ts";
 import { ProgressGate } from "./progress-gate.ts";
-import { formatFeedback, formatReport, sameIdentity, REPORT_ENTRY, SETTING_ENTRY, SECTION, WINDOW, type Identity, type Report } from "./score.ts";
+import { formatFeedback, formatReport, sameIdentity, REPORT_ENTRY, JUDGE_ENTRY, JUDGE_DELIVERY_ENTRY, SETTING_ENTRY, SECTION, WINDOW, type Identity, type Report } from "./score.ts";
 
 const REMINDER = "Behavior score progress reminder (extension-generated, not a new user request)";
+const GLOBAL_CONTEXT_FILES = new Set(["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"]);
 
 type RunSession = {
+  id: string;
+  controller: AbortController;
+  pending: number;
+  abandoned: boolean;
+  previousRunId?: string;
   observer: Observer;
   judgeWindow?: JudgeWindow;
   globalRules: string;
@@ -25,6 +31,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerFlag("behavior-judge-after", { type: "string", default: String(JUDGE_AFTER), description: "Actual operations per external evaluation (positive integer)" });
   let run: RunSession | undefined;
   let extensionInput = false;
+  const backgroundRuns = new Set<RunSession>();
 
   function identity(ctx: ExtensionContext): Identity {
     return { provider: ctx.model?.provider ?? "unknown", model: ctx.model?.id ?? "unknown", thinking: pi.getThinkingLevel() };
@@ -32,10 +39,36 @@ export default function (pi: ExtensionAPI) {
 
   function history(ctx: ExtensionContext) {
     const model = identity(ctx);
-    return ctx.sessionManager.getBranch().flatMap(entry => {
+    const branch = ctx.sessionManager.getBranch();
+    const late = new Map<string, Judgment[]>();
+    const deliveries = new Map<string, Set<number>>();
+    for (const entry of branch) {
+      if (entry.type !== "custom") continue;
+      if (entry.customType === JUDGE_ENTRY) {
+        const data = entry.data as { runId: string; judgment: Judgment } | undefined;
+        if (!data?.runId || !data.judgment) continue;
+        const reviews = late.get(data.runId) ?? [];
+        reviews.push(data.judgment);
+        late.set(data.runId, reviews);
+      } else if (entry.customType === JUDGE_DELIVERY_ENTRY) {
+        const data = entry.data as { runId: string; operations: number } | undefined;
+        if (!data?.runId || !Number.isSafeInteger(data.operations)) continue;
+        const delivered = deliveries.get(data.runId) ?? new Set<number>();
+        delivered.add(data.operations);
+        deliveries.set(data.runId, delivered);
+      }
+    }
+    return branch.flatMap(entry => {
       if (entry.type !== "custom" || entry.customType !== REPORT_ENTRY) return [];
       const report = entry.data as Report | undefined;
-      return report?.version === 1 && report.identity && report.checks && report.metrics && sameIdentity(report.identity, model) ? [report] : [];
+      if (report?.version !== 1 || !report.identity || !report.checks || !report.metrics || !sameIdentity(report.identity, model)) return [];
+      if (!report.judgeRunId) return [report];
+      const reviews = late.get(report.judgeRunId) ?? [];
+      const delivered = deliveries.get(report.judgeRunId);
+      if (!reviews.length && !delivered?.size) return [report];
+      const judgments = [...(report.judgments ?? []), ...reviews].sort((a, b) => a.operations - b.operations)
+        .map(review => delivered?.has(review.operations) ? { ...review, delivered: true } : review);
+      return [{ ...report, judgments, judgePending: Math.max(0, (report.judgePending ?? 0) - reviews.length) }];
     }).slice(-WINDOW);
   }
 
@@ -60,6 +93,10 @@ export default function (pi: ExtensionAPI) {
     const observer = new Observer(identity(ctx), ctx.cwd, new Set(pi.getAllTools().filter(t => t.sourceInfo.source === "builtin" && t.sourceInfo.path === `builtin:${t.name}`).map(t => t.name)));
     const progress = new ProgressGate();
     run = {
+      id: randomUUID(),
+      controller: new AbortController(),
+      pending: 0,
+      abandoned: false,
       observer,
       globalRules: "",
       judgments: [],
@@ -75,11 +112,15 @@ export default function (pi: ExtensionAPI) {
       const agentDir = resolve(getAgentDir());
       // Use the actual loaded global context, not the full system prompt or project AGENTS.
       current.globalRules = (event.systemPromptOptions.contextFiles ?? [])
-        .filter(f => dirname(resolve(f.path)) === agentDir)
+        .filter(f => dirname(resolve(f.path)) === agentDir && GLOBAL_CONTEXT_FILES.has(basename(f.path)))
         .map(f => f.content).join("\n\n");
     }
     if (current.feedbackEnabled) {
-      const feedback = formatFeedback(history(ctx));
+      const reports = history(ctx);
+      if (current.judgeWindow) current.previousRunId = reports.filter(report =>
+        report.judgePending || report.judgments?.some(review => review.status === "ok" && review.delivered === false && review.findings?.length)
+      ).at(-1)?.judgeRunId;
+      const feedback = formatFeedback(reports);
       if (feedback) event.systemPromptOptions.sections[SECTION] = feedback;
     }
   });
@@ -109,62 +150,75 @@ export default function (pi: ExtensionAPI) {
   pi.on("context_with_system", (event, ctx) => {
     const current = run;
     if (!current?.feedbackEnabled) return;
-    const judgeDue = current.judgeWindow?.ready();
-    const remind = current.progress.reminderDue;
-    if (!remind && !judgeDue) return;
-    // Change only this request; do not persist synthetic user messages or tool results.
-    let index = event.messages.length - 1;
-    while (index >= 0 && event.messages[index].role !== "toolResult") {
-      const { role } = event.messages[index--];
-      if (role === "user" || role === "assistant") return;
-    }
-    if (index < 0) return;
-    const message = event.messages[index];
-    if (message.role !== "toolResult") return;
+    // Progress reminders still require a trailing tool result. Ready reviews do not.
     const messages = [...event.messages];
-    const content = [...message.content];
-    if (remind) {
-      const seconds = current.progress.secondsSinceUpdate;
-      content.push({
-        type: "text",
-        text: `\n\n[${REMINDER}] ${current.progress.calls} tool calls and ${seconds}s since the last visible progress (or task start). Give a brief factual update in the user's language now: confirmed findings, problems if any, and next step. Then continue authorized work. Do not ask for re-approval or stop solely for this reminder.`,
-      });
+    let index = messages.length - 1;
+    while (index >= 0 && messages[index].role !== "toolResult") {
+      const { role } = messages[index--];
+      if (role === "user" || role === "assistant") { index = -1; break; }
+    }
+    const feedback: string[] = [];
+    if (index >= 0 && current.progress.reminderDue) {
+      feedback.push(`[${REMINDER}] ${current.progress.calls} tool calls and ${current.progress.secondsSinceUpdate}s since the last visible progress (or task start). Give a brief factual update in the user's language now: confirmed findings, problems if any, and next step. Then continue authorized work. Do not ask for re-approval or stop solely for this reminder.`);
       current.progress.reminderSent();
     }
-    messages[index] = { ...message, content };
-    if (judgeDue && current.judgeWindow) {
-      const window = current.judgeWindow;
-      const inputs = window.take();
-      const rules = getCurrentSystemPrompt(event.messages.map(message => {
-        if (message.role !== "system" || !message.sections) return message;
-        const sections = { ...message.sections };
-        if (typeof sections.project_context === "string") {
-          sections.project_context = current.globalRules && sections.project_context.includes(current.globalRules) ? current.globalRules : null;
-        }
-        delete sections.cwd;
-        delete sections.skills;
-        delete sections[SECTION];
-        return { ...message, sections };
-      }));
-      return Promise.all(inputs.map(input => evaluate(ctx, pi.getThinkingLevel(), String(pi.getFlag("behavior-judge-model") ?? "same"), String(pi.getFlag("behavior-judge-thinking") ?? "same"), rules, input))).then(reviews => {
-        if (run !== current) return { messages };
-        current.judgments.push(...reviews);
-        for (const review of reviews) {
-          const feedback = formatJudgment(review);
-          if (feedback) content.push({ type: "text", text: "\n\n" + feedback });
-        }
-        return { messages };
-      });
+    const ready = current.judgments.filter(review => review.status === "ok" && !review.delivered).sort((a, b) => a.operations - b.operations);
+    for (const review of ready) {
+      const text = formatJudgment(review);
+      if (text) feedback.push(text);
+      review.delivered = true;
+    }
+    // A normally settled run may finish before its evaluator. Carry its undelivered
+    // observations to the following user run, without reviving the previous task.
+    if (current.previousRunId) {
+      const previous = history(ctx).find(report => report.judgeRunId === current.previousRunId);
+      for (const review of previous?.judgments ?? []) {
+        if (review.status !== "ok" || review.delivered !== false) continue;
+        const text = formatJudgment(review, true);
+        if (!text) continue;
+        feedback.push(text);
+        pi.appendEntry(JUDGE_DELIVERY_ENTRY, { runId: current.previousRunId, operations: review.operations });
+      }
+    }
+    if (!feedback.length) return;
+    if (index >= 0) {
+      const message = messages[index];
+      if (message.role !== "toolResult") return;
+      messages[index] = { ...message, content: [...message.content, ...feedback.map(text => ({ type: "text" as const, text: "\n\n" + text }))] };
+    } else {
+      // During steering/compaction or at a new user request no trailing tool
+      // message may exist. Add a request-only advisory, never a fake user prompt.
+      messages.unshift({ role: "system", content: "", sections: { behavior_score_live: feedback.join("\n\n") }, timestamp: 0 });
     }
     return { messages };
   });
   pi.on("tool_execution_start", event => run?.observer.toolStart(event));
-  pi.on("tool_execution_end", event => {
+  pi.on("tool_execution_end", (event, ctx) => {
     const current = run;
     if (!current) return;
     const before = current.observer.actualOperations;
     const signature = current.observer.toolEnd(event);
-    if (current.observer.actualOperations > before) current.judgeWindow?.tool(event.toolName, event.isError, current.observer.judgeChecks(), signature);
+    if (current.observer.actualOperations === before || !current.judgeWindow) return;
+    current.judgeWindow.tool(event.toolName, event.isError, current.observer.judgeChecks(), signature);
+    // Launch at the threshold, without making the tool or main agent wait.
+    if (!current.judgeWindow.ready()) return;
+    for (const input of current.judgeWindow.take()) {
+      current.pending++;
+      backgroundRuns.add(current);
+      void evaluate(ctx, pi.getThinkingLevel(), String(pi.getFlag("behavior-judge-model") ?? "same"), String(pi.getFlag("behavior-judge-thinking") ?? "same"), current.globalRules, input, current.controller.signal).then(review => {
+        current.pending--;
+        if (!current.pending) backgroundRuns.delete(current);
+        if (current.abandoned) return;
+        review.delivered = false;
+        if (run === current) {
+          current.judgments.push(review);
+        } else if (ctx.sessionManager.getBranch().some(entry => entry.type === "custom" && entry.customType === REPORT_ENTRY && (entry.data as Report | undefined)?.judgeRunId === current.id)) {
+          // The original report is immutable. Late reviews are associated with it
+          // only while its branch is still active.
+          pi.appendEntry(JUDGE_ENTRY, { runId: current.id, judgment: review });
+        }
+      }).catch(() => ctx.ui.notify("外部评审记录保存失败；主任务不受影响。", "warning"));
+    }
   });
 
   pi.on("agent_before_settle", event => { if (run) run.errored = event.outcome === "error"; });
@@ -172,12 +226,22 @@ export default function (pi: ExtensionAPI) {
     const current = run;
     if (!current) return;
     const report = current.observer.finish(event.aborted, current.errored);
-    if (current.judgments.length) report.judgments = current.judgments;
+    if (event.aborted) current.controller.abort();
+    if (current.judgments.length || current.pending) {
+      report.judgeRunId = current.id;
+      report.judgments = [...current.judgments].sort((a, b) => a.operations - b.operations);
+      report.judgePending = current.pending;
+    }
     pi.appendEntry(REPORT_ENTRY, report);
     run = undefined;
     extensionInput = false;
   });
   function resetObservation() {
+    for (const current of backgroundRuns) {
+      current.abandoned = true;
+      current.controller.abort();
+    }
+    backgroundRuns.clear();
     run = undefined;
     extensionInput = false;
   }
