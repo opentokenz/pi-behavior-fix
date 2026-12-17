@@ -3,36 +3,28 @@ import { getCurrentSystemPrompt } from "@earendil-works/pi-ai";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { evaluate, formatJudgment, JudgeWindow, JUDGE_AFTER, type Judgment } from "./judge.ts";
 import { Observer } from "./observer.ts";
-import { formatFeedback, formatReport, sameIdentity, PROGRESS_AFTER, REPORT_ENTRY, SETTING_ENTRY, SECTION, WINDOW, type Identity, type Report } from "./score.ts";
+import { ProgressGate } from "./progress-gate.ts";
+import { formatFeedback, formatReport, sameIdentity, REPORT_ENTRY, SETTING_ENTRY, SECTION, WINDOW, type Identity, type Report } from "./score.ts";
 
-const GATE_AFTER = 20;
 const REMINDER = "Behavior score progress reminder (extension-generated, not a new user request)";
+
+type RunSession = {
+  observer: Observer;
+  judgeWindow?: JudgeWindow;
+  globalRules: string;
+  judgments: Judgment[];
+  errored: boolean;
+  feedbackEnabled: boolean;
+  progress: ProgressGate;
+};
 
 export default function (pi: ExtensionAPI) {
   pi.registerFlag("behavior-score", { type: "string", default: "on", description: "Behavior score history and live progress feedback: on or off (observation stays enabled)" });
   pi.registerFlag("behavior-judge-model", { type: "string", default: "same", description: "External evaluator: same, off, or provider/model-id" });
   pi.registerFlag("behavior-judge-thinking", { type: "string", default: "same", description: "Evaluator thinking: same, off, minimal, low, medium, high, xhigh, max" });
   pi.registerFlag("behavior-judge-after", { type: "string", default: String(JUDGE_AFTER), description: "Actual operations per external evaluation (positive integer)" });
-  let observer: Observer | undefined;
-  let judgeWindow: JudgeWindow | undefined;
-  let globalRules = "";
-  let judgments: Judgment[] = [];
+  let run: RunSession | undefined;
   let extensionInput = false;
-  let errored = false;
-  let liveFeedback = false;
-  let calls = 0;
-  let lastUpdate = Date.now();
-  let nextGate = GATE_AFTER;
-  let reminded = false;
-  let blockedBatch = false;
-
-  function resetProgress() {
-    calls = 0;
-    lastUpdate = Date.now();
-    nextGate = GATE_AFTER;
-    reminded = false;
-    blockedBatch = false;
-  }
 
   function identity(ctx: ExtensionContext): Identity {
     return { provider: ctx.model?.provider ?? "unknown", model: ctx.model?.id ?? "unknown", thinking: pi.getThinkingLevel() };
@@ -64,57 +56,62 @@ export default function (pi: ExtensionAPI) {
       return;
     }
     // Queued follow-ups can be part of the same unsettled user-initiated run.
-    if (observer) return;
-    errored = false;
-    observer = new Observer(identity(ctx), ctx.cwd, new Set(pi.getAllTools().filter(t => t.sourceInfo.source === "builtin" && t.sourceInfo.path === `builtin:${t.name}`).map(t => t.name)));
-    resetProgress();
-    liveFeedback = feedbackEnabled(ctx);
-    judgments = [];
-    if (liveFeedback && pi.getFlag("behavior-judge-model") !== "off") {
+    if (run) return;
+    const observer = new Observer(identity(ctx), ctx.cwd, new Set(pi.getAllTools().filter(t => t.sourceInfo.source === "builtin" && t.sourceInfo.path === `builtin:${t.name}`).map(t => t.name)));
+    const progress = new ProgressGate();
+    run = {
+      observer,
+      globalRules: "",
+      judgments: [],
+      errored: false,
+      feedbackEnabled: feedbackEnabled(ctx),
+      progress,
+    };
+    const current = run;
+    if (current.feedbackEnabled && pi.getFlag("behavior-judge-model") !== "off") {
       const threshold = Number(pi.getFlag("behavior-judge-after") ?? JUDGE_AFTER);
-      if (Number.isSafeInteger(threshold) && threshold > 0) judgeWindow = new JudgeWindow(threshold);
+      if (Number.isSafeInteger(threshold) && threshold > 0) current.judgeWindow = new JudgeWindow(threshold);
       else ctx.ui.notify("外部评审阈值须为正整数；本轮外部评审已关闭。", "warning");
       const agentDir = resolve(getAgentDir());
       // Use the actual loaded global context, not the full system prompt or project AGENTS.
-      globalRules = (event.systemPromptOptions.contextFiles ?? [])
+      current.globalRules = (event.systemPromptOptions.contextFiles ?? [])
         .filter(f => dirname(resolve(f.path)) === agentDir)
         .map(f => f.content).join("\n\n");
     }
-    if (liveFeedback) {
+    if (current.feedbackEnabled) {
       const feedback = formatFeedback(history(ctx));
       if (feedback) event.systemPromptOptions.sections[SECTION] = feedback;
     }
   });
   pi.on("message_end", ({ message }) => {
+    const current = run;
+    if (!current) return;
     if (message.role === "assistant") {
-      observer?.assistant(message);
-      judgeWindow?.assistant(message.content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n"));
-    } else if (message.role === "user") observer?.userMessage();
-    if (!liveFeedback) return;
-    if (message.role === "user") resetProgress();
+      current.observer.assistant(message);
+      current.judgeWindow?.assistant(message.content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n"));
+    } else if (message.role === "user") current.observer.userMessage();
+    if (!current.feedbackEnabled) return;
+    if (message.role === "user") current.progress.userMessage();
     if (message.role !== "assistant") return;
-    blockedBatch = false;
     // Thinking, tool logs and extension messages are not visible progress.
-    if (message.content.some(block => block.type === "text" && block.text.trim())) resetProgress();
+    current.progress.assistantMessage(message.content.some(block => block.type === "text" && block.text.trim()));
   });
 
   pi.on("tool_call", event => {
-    if (!liveFeedback || event.parentToolCallId) return;
+    const current = run;
+    if (!current?.feedbackEnabled || event.parentToolCallId) return;
     // Do not interrupt a fresh parallel batch before the model has seen a reminder.
-    if (blockedBatch || (reminded && calls >= nextGate)) {
-      if (!blockedBatch) {
-        blockedBatch = true;
-        nextGate = calls + GATE_AFTER;
-      }
-      return { block: true, reason: `${REMINDER}: TOOL NOT EXECUTED; no changes or other effects from this call. ${calls} tool calls without visible progress after a reminder. Give a short update in the user's language: confirmed findings, next step. Retry only the unexecuted calls, then continue authorized work without asking for approval.` };
+    if (current.progress.toolCall()) {
+      return { block: true, reason: `${REMINDER}: TOOL NOT EXECUTED; no changes or other effects from this call. ${current.progress.calls} tool calls without visible progress after a reminder. Give a short update in the user's language: confirmed findings, next step. Retry only the unexecuted calls, then continue authorized work without asking for approval.` };
     }
-    calls++;
   });
 
   pi.on("context_with_system", (event, ctx) => {
-    const judgeDue = judgeWindow?.ready();
-    const remind = calls >= PROGRESS_AFTER;
-    if (!liveFeedback || (!remind && !judgeDue)) return;
+    const current = run;
+    if (!current?.feedbackEnabled) return;
+    const judgeDue = current.judgeWindow?.ready();
+    const remind = current.progress.reminderDue;
+    if (!remind && !judgeDue) return;
     // Change only this request; do not persist synthetic user messages or tool results.
     let index = event.messages.length - 1;
     while (index >= 0 && event.messages[index].role !== "toolResult") {
@@ -127,22 +124,22 @@ export default function (pi: ExtensionAPI) {
     const messages = [...event.messages];
     const content = [...message.content];
     if (remind) {
-      const seconds = Math.floor((Date.now() - lastUpdate) / 1000);
+      const seconds = current.progress.secondsSinceUpdate;
       content.push({
         type: "text",
-        text: `\n\n[${REMINDER}] ${calls} tool calls and ${seconds}s since the last visible progress (or task start). Give a brief factual update in the user's language now: confirmed findings, problems if any, and next step. Then continue authorized work. Do not ask for re-approval or stop solely for this reminder.`,
+        text: `\n\n[${REMINDER}] ${current.progress.calls} tool calls and ${seconds}s since the last visible progress (or task start). Give a brief factual update in the user's language now: confirmed findings, problems if any, and next step. Then continue authorized work. Do not ask for re-approval or stop solely for this reminder.`,
       });
-      reminded = true;
+      current.progress.reminderSent();
     }
     messages[index] = { ...message, content };
-    if (judgeDue && judgeWindow && observer) {
-      const window = judgeWindow;
+    if (judgeDue && current.judgeWindow) {
+      const window = current.judgeWindow;
       const inputs = window.take();
       const rules = getCurrentSystemPrompt(event.messages.map(message => {
         if (message.role !== "system" || !message.sections) return message;
         const sections = { ...message.sections };
         if (typeof sections.project_context === "string") {
-          sections.project_context = globalRules && sections.project_context.includes(globalRules) ? globalRules : null;
+          sections.project_context = current.globalRules && sections.project_context.includes(current.globalRules) ? current.globalRules : null;
         }
         delete sections.cwd;
         delete sections.skills;
@@ -150,8 +147,8 @@ export default function (pi: ExtensionAPI) {
         return { ...message, sections };
       }));
       return Promise.all(inputs.map(input => evaluate(ctx, pi.getThinkingLevel(), String(pi.getFlag("behavior-judge-model") ?? "same"), String(pi.getFlag("behavior-judge-thinking") ?? "same"), rules, input))).then(reviews => {
-        if (judgeWindow !== window) return { messages };
-        judgments.push(...reviews);
+        if (run !== current) return { messages };
+        current.judgments.push(...reviews);
         for (const review of reviews) {
           const feedback = formatJudgment(review);
           if (feedback) content.push({ type: "text", text: "\n\n" + feedback });
@@ -161,37 +158,28 @@ export default function (pi: ExtensionAPI) {
     }
     return { messages };
   });
-  pi.on("tool_execution_start", event => observer?.toolStart(event));
+  pi.on("tool_execution_start", event => run?.observer.toolStart(event));
   pi.on("tool_execution_end", event => {
-    if (!observer) return;
-    const before = observer.actualOperations;
-    const signature = observer.toolEnd(event);
-    if (observer.actualOperations > before) judgeWindow?.tool(event.toolName, event.isError, observer.judgeChecks(), signature);
+    const current = run;
+    if (!current) return;
+    const before = current.observer.actualOperations;
+    const signature = current.observer.toolEnd(event);
+    if (current.observer.actualOperations > before) current.judgeWindow?.tool(event.toolName, event.isError, current.observer.judgeChecks(), signature);
   });
 
-  pi.on("agent_before_settle", event => { if (observer) errored = event.outcome === "error"; });
+  pi.on("agent_before_settle", event => { if (run) run.errored = event.outcome === "error"; });
   pi.on("agent_settled", (event) => {
-    if (!observer) return;
-    const report = observer.finish(event.aborted, errored);
-    if (judgments.length) report.judgments = judgments;
+    const current = run;
+    if (!current) return;
+    const report = current.observer.finish(event.aborted, current.errored);
+    if (current.judgments.length) report.judgments = current.judgments;
     pi.appendEntry(REPORT_ENTRY, report);
-    observer = undefined;
-    judgeWindow = undefined;
-    globalRules = "";
-    judgments = [];
+    run = undefined;
     extensionInput = false;
-    liveFeedback = false;
-    resetProgress();
   });
   function resetObservation() {
-    observer = undefined;
-    judgeWindow = undefined;
-    globalRules = "";
-    judgments = [];
+    run = undefined;
     extensionInput = false;
-    errored = false;
-    liveFeedback = false;
-    resetProgress();
   }
   pi.on("session_start", resetObservation);
   pi.on("session_tree", resetObservation);

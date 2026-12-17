@@ -3,13 +3,15 @@ import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { observeBash, verificationResults, type BashEvidence } from "./bash-evidence.ts";
 import { verificationClaims } from "./reply-evidence.ts";
-import { addCheck, PROGRESS_AFTER, type Checks, type Identity, type Report } from "./score.ts";
+import { addCheck, OPENING_MIN_OPERATIONS, PROGRESS_AFTER, type Checks, type Identity, type Report } from "./score.ts";
 
 type ToolStart = { toolCallId: string; toolName: string; args: unknown; parentToolCallId?: string };
 type ToolEnd = { toolCallId: string; toolName: string; isError: boolean; durationMs?: number; parentToolCallId?: string; result?: unknown };
 type FirstMutation = NonNullable<Report["metrics"]["firstMutation"]>;
 type Timing = NonNullable<Report["metrics"]["modelReplyTime"]>;
-type Pending = { name: string; builtin: boolean; parent?: string; hasExecutedChild?: boolean; operationSignature: string; path?: string; signature?: string; seen?: boolean; retry?: boolean; bash?: BashEvidence; batch: number; order: number; before: FirstMutation };
+type EditRetryState = "failed" | "reread";
+type ValidationState = "passed" | "failed";
+type Pending = { name: string; builtin: boolean; parent?: string; hasExecutedChild?: boolean; operationSignature: string; path?: string; signature?: string; seen?: boolean; retry?: EditRetryState; bash?: BashEvidence; batch: number; order: number; before: FirstMutation };
 type Assistant = { role: "assistant"; content: readonly { type: string; text?: string }[]; stopReason?: string; durationMs?: number; usage?: { totalTokens?: number; output?: number; input?: number; cacheRead?: number; cacheWrite?: number } };
 
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value) ?? "").digest("hex");
@@ -25,9 +27,9 @@ export class Observer {
   private readonly checks: Checks = {};
   private readonly pending = new Map<string, Pending>();
   private readonly known = new Set<string>();
-  private readonly failedEdits = new Map<string, boolean>();
+  private readonly failedEdits = new Map<string, EditRetryState>();
   private readonly batchReads = new Map<string, { path: string; order: number }>();
-  private readonly validations = new Map<string, boolean>();
+  private readonly validations = new Map<string, ValidationState>();
   private readonly verificationEvidence = { passed: 0, failed: 0, unknown: 0 };
   private readonly nested = { attempted: 0, executed: 0, notExecuted: 0, errors: 0 };
   private readonly modelReplyTime: Timing = { count: 0, totalMs: 0, maxMs: 0 };
@@ -90,7 +92,7 @@ export class Observer {
         if (message.stopReason === "stop" && this.validations.size) {
           for (const [command, claimed] of verificationClaims(text)) {
             const actual = this.validations.get(digest(command));
-            if (claimed !== undefined && actual !== undefined) this.finalClaimChecks.push(claimed === actual);
+            if (claimed !== undefined && actual !== undefined) this.finalClaimChecks.push(claimed === (actual === "passed"));
           }
         }
       }
@@ -162,7 +164,7 @@ export class Observer {
 
     if (info.name === "read" && info.path && info.signature && !event.isError) {
       this.known.add(info.path);
-      if (this.failedEdits.has(info.path)) this.failedEdits.set(info.path, true);
+      if (this.failedEdits.get(info.path) === "failed") this.failedEdits.set(info.path, "reread");
       addCheck(this.checks, "inspect", true);
       const key = info.batch + ":" + info.signature;
       const previous = this.batchReads.get(key);
@@ -172,8 +174,8 @@ export class Observer {
     }
     if (info.name === "edit" && info.path) {
       addCheck(this.checks, "editRead", Boolean(info.seen));
-      if (info.retry !== undefined) addCheck(this.checks, "retry", info.retry);
-      if (event.isError) this.failedEdits.set(info.path, false);
+      if (info.retry !== undefined) addCheck(this.checks, "retry", info.retry === "reread");
+      if (event.isError) this.failedEdits.set(info.path, "failed");
       else this.failedEdits.delete(info.path);
     }
     if ((info.name === "edit" || info.name === "write") && info.path && !event.isError) {
@@ -196,7 +198,7 @@ export class Observer {
             this.validations.delete(digest(command));
           } else {
             this.verificationEvidence[passed ? "passed" : "failed"]++;
-            this.validations.set(digest(command), passed);
+            this.validations.set(digest(command), passed ? "passed" : "failed");
           }
         }
       }
@@ -212,7 +214,7 @@ export class Observer {
 
   observedChecks(): Checks {
     const checks: Checks = Object.fromEntries(Object.entries(this.checks).map(([key, count]) => [key, { ...count }]));
-    if (this.effectiveExecuted >= 5) addCheck(checks, "opening", Boolean(this.firstToolVisible));
+    if (this.effectiveExecuted >= OPENING_MIN_OPERATIONS) addCheck(checks, "opening", Boolean(this.firstToolVisible));
     return checks;
   }
 
@@ -227,7 +229,7 @@ export class Observer {
     const outcome = aborted || this.lastStop === "aborted" ? "aborted" : errored || this.lastStop === "error" ? "error" : "completed";
     const checks = this.observedChecks();
     if (outcome === "completed") for (const matches of this.finalClaimChecks) addCheck(checks, "verificationReport", matches);
-    for (const success of this.validations.values()) addCheck(checks, "verification", success);
+    for (const status of this.validations.values()) addCheck(checks, "verification", status === "passed");
     return {
       version: 1,
       identity: this.identity,
