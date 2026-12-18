@@ -43,6 +43,7 @@ export type Report = {
   checks: Checks;
   judgments?: Judgment[];
   judgeRunId?: string;
+  judgeRulesRevision?: string;
   judgePending?: number;
   metrics: { attempted: number; executed: number; notExecuted: number; errors: number; maxGap: number; visibleUpdates: number; durationMs: number; tokens: number; outputTokens: number; knownMutations: number; progressAfter?: number; textChecks?: 1; modelReplyTime?: Timing; toolTime?: Timing; nested?: { attempted: number; executed: number; notExecuted: number; errors: number }; effectiveExecuted?: number; verificationEvidence?: { passed: number; failed: number; unknown: number }; firstMutation?: { elapsedMs: number; topToolsBefore: number; nestedToolsBefore: number; assistantResponses: number; outputTokens: number }; inputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number };
 };

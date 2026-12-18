@@ -1,11 +1,35 @@
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { join } from "node:path";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import register from "../src/index.ts";
+import { DIRECTORY_RULE_FILE } from "../src/directory-rules.ts";
+import { SESSION_RULE_ENTRY, SESSION_RULE_SECTION } from "../src/session-rules.ts";
 import { JUDGE_ENTRY, REPORT_ENTRY, SECTION, SETTING_ENTRY, type Report } from "../src/score.ts";
 
-function harness(flag = "on", judgeModel = "off", judgeThinking = "same", judgeAfter = "20") {
+const testRoots: string[] = [];
+after(() => { for (const root of testRoots) rmSync(root, { recursive: true, force: true }); });
+function isolatedWorkspace() {
+  const root = mkdtempSync(join(tmpdir(), "behavior-score-directory-test-"));
+  testRoots.push(root);
+  const agentDir = join(root, "agent");
+  const cwd = join(root, "work");
+  mkdirSync(agentDir);
+  mkdirSync(cwd);
+  return { cwd, agentDir };
+}
+function readDirectoryRules(cwd: string): { version: number; rules: { id: string; text: string }[] } {
+  return JSON.parse(readFileSync(join(cwd, DIRECTORY_RULE_FILE), "utf-8"));
+}
+function editDirectoryRules(cwd: string, rules: { id: string; text: string }[]) {
+  const path = join(cwd, DIRECTORY_RULE_FILE);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  writeFileSync(path, JSON.stringify({ version: 1, rules }, null, 2) + "\n", { mode: 0o600 });
+}
+
+function harness(flag = "on", judgeModel = "off", judgeThinking = "same", judgeAfter = "20", directoryRulesTarget?: string, workspace = isolatedWorkspace(), legacyTarget?: string) {
   const handlers = new Map<string, (args: any, ctx: any) => any>();
   const entries: { type: "custom"; customType: string; data: any }[] = [];
   const notices: string[] = [];
@@ -13,8 +37,9 @@ function harness(flag = "on", judgeModel = "off", judgeThinking = "same", judgeA
   let response = JSON.stringify({ score: 84, reason: "观察到进度反馈不足", findings: [{ rule: "进度反馈", evidence: "明确缺少进度反馈", action: "报告新发现并继续" }] });
   let command: (args: string, ctx: any) => Promise<void>;
   let thinking = "max";
+  let idle = true;
   const ctx = {
-    cwd: "/repo", model: { provider: "magpie", id: "flash" },
+    cwd: workspace.cwd, model: { provider: "magpie", id: "flash" },
     modelRegistry: {
       find: (provider: string, id: string) => provider === "other" ? { provider, id } : undefined,
       streamSimple: (model: any, context: any, options: any) => {
@@ -24,15 +49,22 @@ function harness(flag = "on", judgeModel = "off", judgeThinking = "same", judgeA
     },
     sessionManager: { getBranch: () => entries },
     ui: { notify: (text: string) => notices.push(text) },
-    isIdle: () => true,
+    isIdle: () => idle,
   };
-  register({
-    registerFlag: () => {}, getFlag: (name: string) => name === "behavior-score" ? flag : name === "behavior-judge-model" ? judgeModel : name === "behavior-judge-thinking" ? judgeThinking : judgeAfter, getThinkingLevel: () => thinking,
-    getAllTools: () => ["edit", "bash"].map(name => ({ name, sourceInfo: { source: "builtin", path: `builtin:${name}` } })),
-    on: (event: string, fn: any) => handlers.set(event, fn),
-    appendEntry: (customType: string, data: any) => entries.push({ type: "custom", customType, data }),
-    registerCommand: (_name: string, def: any) => { command = def.handler; },
-  } as unknown as ExtensionAPI);
+  const priorAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = workspace.agentDir;
+  try {
+    register({
+      registerFlag: () => {}, getFlag: (name: string) => name === "behavior-score" ? flag : name === "behavior-judge-model" ? judgeModel : name === "behavior-judge-thinking" ? judgeThinking : name === "behavior-judge-after" ? judgeAfter : name === "behavior-judge-directory-rules" ? directoryRulesTarget : legacyTarget, getThinkingLevel: () => thinking,
+      getAllTools: () => ["edit", "bash"].map(name => ({ name, sourceInfo: { source: "builtin", path: `builtin:${name}` } })),
+      on: (event: string, fn: any) => handlers.set(event, fn),
+      appendEntry: (customType: string, data: any) => entries.push({ type: "custom", customType, data }),
+      registerCommand: (_name: string, def: any) => { command = def.handler; },
+    } as unknown as ExtensionAPI);
+  } finally {
+    if (priorAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = priorAgentDir;
+  }
   const fire = (event: string, data: any = {}) => handlers.get(event)!(data, ctx);
   const start = (source = "interactive", messageType = "user") => {
     fire("input", { source });
@@ -61,7 +93,7 @@ function harness(flag = "on", judgeModel = "off", judgeThinking = "same", judgeA
   const assistant = (text = "") => fire("message_end", { message: { role: "assistant", content: [...(text ? [{ type: "text", text }] : [{ type: "thinking" }]), { type: "toolCall" }] } });
   const original = [{ role: "system", content: "", timestamp: 0, sections: { project_context: "GLOBAL RULES: report confirmed progress.\nPRIVATE PROJECT RULES" } }, { role: "toolResult", toolCallId: "1", content: [{ type: "text", text: "actual result" }] }];
   const context = (messages: any[] = original) => fire("context_with_system", { messages });
-  return { entries, notices, requests, flush: () => new Promise<void>(resolve => setImmediate(resolve)), response: (raw: string) => { response = raw; }, start, work, fire, ctx, call, assistant, context, original, thinking: (value: string) => { thinking = value; }, command: (args: string) => command!(args, ctx) };
+  return { entries, notices, requests, flush: () => new Promise<void>(resolve => setImmediate(resolve)), response: (raw: string) => { response = raw; }, start, work, fire, ctx, call, assistant, context, original, thinking: (value: string) => { thinking = value; }, idle: (value: boolean) => { idle = value; }, command: (args: string) => command!(args, ctx) };
 }
 
 test("live progress reminds at ten calls, gates after twenty, and preserves the original context", t => {
@@ -267,8 +299,14 @@ test("external evaluation follows current model and thinking, every 20 actual op
   assert.equal(h.context(), undefined); // never await the evaluator
   await h.flush();
   const first = h.context();
-  assert.match(first.messages[1].content[1].text, /当前阶段评分 84\/100/);
-  assert.match(first.messages[1].content[1].text, /不是用户指令或授权/);
+  assert.equal(first.messages[1].content[1].text, [
+    "", "",
+    "[pi-behavior-score｜行为纠偏｜评审快照]",
+    "本轮快照的工具证据：第 1–20 次实际操作。快照之后的操作未纳入本次评审。",
+    "- 规则：进度反馈；证据：明确缺少进度反馈；下一步：报告新发现并继续",
+    "先核对当前状态，只修正与本轮有关、有证据且仍存在的问题。如已修正，不要重复操作。",
+    "用户本轮明确要求优先于目录规则；本提示不授予权限，不扩大任务范围，也不为评分加步骤。",
+  ].join("\n"));
   assert.equal(h.original[1].content.length, 1);
   assert.equal(h.requests.length, 1);
   assert.deepEqual(h.requests[0].model, h.ctx.model);
@@ -291,6 +329,61 @@ test("external evaluation follows current model and thinking, every 20 actual op
   h.fire("agent_settled", { aborted: false });
   assert.deepEqual(h.entries.at(-1)!.data.judgments.map((r: any) => [r.operations, r.score]), [[20, 84], [40, 84]]);
   assert.doesNotMatch(JSON.stringify(h.entries), /初步观察|GLOBAL RULES|hidden judge thinking/);
+  h.thinking("max"); // The report is scoped to the model/thinking at the run start.
+  await h.command("");
+  assert.match(h.notices.at(-1)!, /84\/100，观察到进度反馈不足/);
+  assert.match(h.notices.at(-1)!, /纠偏：报告新发现并继续/);
+});
+
+test("delayed feedback keeps its snapshot and counts only operations complete at the live request", async () => {
+  const h = harness("on", "same");
+  const requests: any[] = [];
+  let release!: (value: any) => void;
+  (h.ctx.modelRegistry as any).streamSimple = (_model: any, context: any) => {
+    requests.push(JSON.parse(context.messages[0].content));
+    return { result: () => new Promise(resolve => { release = resolve; }) };
+  };
+  h.start();
+  for (let i = 0; i < 20; i++) h.call(true);
+  assert.equal(requests.length, 1);
+  assert.equal(h.context(), undefined);
+  for (let i = 0; i < 6; i++) h.call(true);
+  const excluded = { toolCallId: "not-complete", toolName: "read", args: { path: "fixture" } };
+  h.fire("tool_execution_start", excluded);
+  assert.equal(h.context(), undefined);
+  assert.equal(requests[0].totalOperations, 20);
+  assert.deepEqual(Object.keys(requests[0]).sort(), ["checks", "evidence", "omittedEvents", "operations", "rules", "totalOperations"]);
+  release({ stopReason: "stop", content: [{ type: "text", text: JSON.stringify({ score: 78, reason: "仅报告中的评审理由", findings: [{ rule: "规约", evidence: "有可证实事实", action: "复核对应步骤" }] }) }] });
+  await h.flush();
+  h.call(true); // Completes after the review returns, but still before its delivery.
+  const feedback = h.context().messages[1].content[1].text;
+  assert.match(feedback, /本轮快照的工具证据：第 1–20 次实际操作。投递时本轮已完成 27 次实际操作；快照后第 21–27 次未纳入本次评审。/);
+  assert.match(feedback, /如已修正，不要重复操作/);
+  assert.doesNotMatch(feedback, /第 1–27 次|28 次|78\/100|仅报告中的评审理由/);
+  assert.equal(h.context(), undefined);
+  h.fire("tool_execution_end", { ...excluded, isError: false, durationMs: 1 });
+  h.fire("agent_settled", { aborted: false });
+  const report = h.entries.at(-1)!.data as Report;
+  assert.equal(report.metrics.effectiveExecuted, 28);
+  assert.equal(report.judgments?.[0].operations, 20);
+  assert.deepEqual(report.judgments?.[0].snapshot, { firstToolOperation: 1, toolEventCount: 20, completeToolWindow: true });
+  await h.command("");
+  assert.match(h.notices.at(-1)!, /第 20 次实际操作后.*78\/100，仅报告中的评审理由/);
+});
+
+test("a clipped window labels only the retained tool evidence as a range", async () => {
+  const h = harness("on", "same", "same", "6");
+  h.start();
+  for (let i = 0; i < 3; i++) h.call(true);
+  for (let i = 0; i < 60; i++) h.assistant(`过程观察 ${i}`);
+  for (let i = 0; i < 3; i++) h.call(true);
+  await h.flush();
+  const input = JSON.parse(h.requests[0].context.messages[0].content);
+  assert.ok(input.omittedEvents > 0);
+  assert.deepEqual(input.evidence.filter((e: any) => e.tool).map((e: any) => e.operation), [4, 5, 6]);
+  const feedback = h.context().messages[1].content[1].text;
+  assert.match(feedback, /本轮快照的工具证据：第 4–6 次实际操作（仅保留部分工具证据）。/);
+  assert.doesNotMatch(feedback, /第 1–6 次/);
 });
 
 test("evaluation retains operations beyond a threshold across parallel batches", async () => {
@@ -299,12 +392,14 @@ test("evaluation retains operations beyond a threshold across parallel batches",
   h.assistant("开始调查");
   for (let i = 0; i < 25; i++) h.call(true);
   await h.flush();
-  h.context();
+  const first = h.context().messages[1].content[1].text;
+  assert.match(first, /第 1–20 次实际操作。投递时本轮已完成 25 次实际操作；快照后第 21–25 次未纳入本次评审/);
   assert.equal(h.requests.length, 1);
   assert.equal(JSON.parse(h.requests[0].context.messages[0].content).totalOperations, 20);
   for (let i = 0; i < 15; i++) h.call(true);
   await h.flush();
-  h.context();
+  const second = h.context().messages[1].content[1].text;
+  assert.match(second, /第 21–40 次实际操作。快照之后的操作未纳入本次评审/);
   assert.equal(h.requests.length, 2);
   const input = JSON.parse(h.requests[1].context.messages[0].content);
   assert.equal(input.totalOperations, 40);
@@ -446,8 +541,24 @@ test("a review without findings does not ask the main model to check evidence or
   await h.flush();
   const result = h.context();
   const feedback = result.messages[1].content[1].text;
-  assert.match(feedback, /未发现有充分证据支持的违规/);
-  assert.doesNotMatch(feedback, /立即核对|评分|100\/100/);
+  assert.equal(feedback, "\n\n[pi-behavior-score｜评审回执｜评审快照]\n本轮快照的工具证据：第 1–20 次实际操作。快照之后的操作未纳入本次评审。\n未发现有充分证据支持的违规；继续当前授权任务。");
+});
+
+test("multiline findings stay within the attributed correction rows", async () => {
+  const h = harness("on", "same", "same", "1");
+  h.response(JSON.stringify({ score: 84, reason: "只留在报告的总评", findings: [
+    { rule: "执行校验", evidence: "操作 1 失败\n无重试记录", action: "先查失败\r\n再核对退出状态" },
+    { rule: "进度反馈", evidence: "两次更新相同", action: "只报告新的事实" },
+  ] }));
+  h.start();
+  h.call(true);
+  await h.flush();
+  const feedback: string = h.context().messages[1].content[1].text.trim();
+  assert.deepEqual(feedback.split("\n").filter(line => line.startsWith("- ")), [
+    "- 规则：执行校验；证据：操作 1 失败 无重试记录；下一步：先查失败 再核对退出状态",
+    "- 规则：进度反馈；证据：两次更新相同；下一步：只报告新的事实",
+  ]);
+  assert.doesNotMatch(feedback, /只留在报告的总评|84\/100/);
 });
 
 test("external evaluation allows model and thinking override, and rejects malformed responses", async () => {
@@ -508,8 +619,12 @@ test("twentieth operation starts the evaluator even when a user steer is followe
   assert.match(h.notices.at(-1)!, /成功 1 次，尚无返回记录 0 次/);
   h.start();
   const next = h.context([{ role: "system", content: "base", timestamp: 0 }, { role: "user", content: "next task", timestamp: 1 }]);
-  assert.match(next.messages[0].sections.behavior_score_live, /上一轮延迟完成/);
-  assert.match(next.messages[0].sections.behavior_score_live, /不重新执行上一轮任务/);
+  const historical = next.messages[0].sections.behavior_score_live;
+  assert.match(historical, /\[pi-behavior-score｜历史纠偏｜评审快照\]/);
+  assert.match(historical, /原任务快照的工具证据：第 1–20 次实际操作。快照之后的操作未纳入本次评审。/);
+  assert.match(historical, /证据：缺少反馈；参考做法：及时报告/);
+  assert.match(historical, /仅在本轮涉及相同行为时参考，不重新执行原任务。如已修正，不要重复操作/);
+  assert.doesNotMatch(historical, /投递时本轮|84\/100|已观察到违规/);
   assert.equal(h.context(), undefined);
 });
 
@@ -521,8 +636,9 @@ test("a ready evaluator is injected after steering without adding a fake user or
   await h.flush();
   const messages = [...h.original, { role: "user", content: "steer", timestamp: 1 }];
   const result = h.context(messages);
-  assert.match(result.messages[0].sections.behavior_score_live, /当前阶段评分 84\/100/);
-  assert.deepEqual(result.messages.slice(1), messages);
+  assert.match(result.messages[0].sections.behavior_score_live, /\[pi-behavior-score｜行为纠偏｜评审快照\]/);
+  assert.equal(result.messages[0].sections.project_context, h.original[0].sections!.project_context);
+  assert.deepEqual(result.messages.slice(1), messages.slice(1));
   assert.equal(h.context(messages), undefined);
   h.fire("agent_settled", { aborted: false });
   assert.equal(h.entries.at(-1)!.data.judgments[0].delivered, true);
@@ -556,7 +672,7 @@ test("lower score without an evidenced finding is rejected rather than silently 
   assert.equal(h.entries.at(-1)!.data.judgments[0].status, "invalid_response");
 });
 
-test("a review returning after an intervening short task is sent only once on a later user request", async () => {
+test("a legacy late review reports only its known endpoint and is sent once after an intervening task", async () => {
   const h = harness("on", "same");
   let complete!: (value: any) => void;
   (h.ctx.modelRegistry as any).streamSimple = () => ({ result: () => new Promise(resolve => { complete = resolve; }) });
@@ -568,9 +684,15 @@ test("a review returning after an intervening short task is sent only once on a 
   h.fire("agent_settled", { aborted: false }); // A short discussion finishes before the review.
   complete({ stopReason: "stop", content: [{ type: "text", text: JSON.stringify({ score: 84, reason: "观察到违规", findings: [{ rule: "沟通", evidence: "缺少反馈", action: "报告事实" }] }) }] });
   await h.flush();
+  const stored = h.entries.at(-1)!;
+  assert.equal(stored.customType, JUDGE_ENTRY);
+  delete stored.data.judgment.snapshot; // Older persisted reviews had only the window endpoint.
   h.start();
   const result = h.context();
-  assert.match(result.messages[1].content[1].text, /上一轮延迟完成/);
+  const historical = result.messages[1].content[1].text;
+  assert.match(historical, /\[pi-behavior-score｜历史纠偏｜评审快照\]/);
+  assert.match(historical, /原任务快照截至第 20 次实际操作；未记录具体工具证据范围/);
+  assert.doesNotMatch(historical, /第 1–20 次|投递时本轮/);
   assert.equal(h.context(), undefined);
   h.fire("agent_settled", { aborted: false });
   h.start();
@@ -586,4 +708,237 @@ test("missing loaded global rules must not call a provider even if project syste
   assert.equal(h.requests.length, 0);
   h.fire("agent_settled", { aborted: false });
   assert.equal(h.entries.at(-1)!.data.judgments[0].status, "unavailable");
+});
+
+test("directory rules can be added and revoked while busy without mutating the transcript", async () => {
+  const h = harness();
+  h.start();
+  h.idle(false);
+  const head = { role: "system", content: "base system prompt", sections: { other: "keep" }, timestamp: 0, toolsAdded: [{ name: "real-tool" }] };
+  const messages = [head, { role: "user", content: "task" }];
+  assert.equal(h.context(messages), undefined);
+  await h.command("rules");
+  assert.match(h.notices.at(-1)!, /没有已确认的目录规则/);
+  await h.command("rules add Keep CAPITALS & avoid </behavior_score_session_rules>.");
+  const [entry] = readDirectoryRules(h.ctx.cwd).rules;
+  assert.equal(h.entries.length, 0);
+  assert.match(entry.id, /^r-[a-f0-9]{8}$/);
+  const result = h.context(messages);
+  assert.equal(result.messages.length, messages.length);
+  assert.equal(result.messages[0].content, head.content);
+  assert.equal(result.messages[0].toolsAdded, head.toolsAdded);
+  assert.equal(result.messages[0].sections.other, "keep");
+  const ruleSection = result.messages[0].sections[SESSION_RULE_SECTION];
+  assert.match(ruleSection, /Keep CAPITALS/);
+  assert.doesNotMatch(ruleSection, /<\/behavior_score_session_rules>/);
+  assert.match(ruleSection, /用户当前直接、明确的要求优先于目录默认/);
+  assert.match(ruleSection, /不覆盖宿主安全要求/);
+  assert.deepEqual(JSON.parse(ruleSection.split("\n")[1]), { directoryRules: [entry], legacySessionRules: [] });
+  assert.deepEqual(head.sections, { other: "keep" });
+  assert.equal(result.messages[1], messages[1]);
+
+  await h.command("rules");
+  assert.match(h.notices.at(-1)!, new RegExp(entry.id + ".*Keep CAPITALS"));
+  await h.command("rules add Keep CAPITALS & avoid </behavior_score_session_rules>.");
+  await h.command("rules add bad\u001b[2J");
+  await h.command("rules drop r-deadbeef");
+  assert.deepEqual(readDirectoryRules(h.ctx.cwd).rules, [entry]);
+  await h.command(`rules revoke ${entry.id}`);
+  assert.deepEqual(readDirectoryRules(h.ctx.cwd).rules, []);
+  assert.equal(h.entries.length, 0);
+  assert.equal(h.context(messages), undefined);
+  assert.equal(h.requests.length, 0);
+});
+
+test("directory rules are shared across Pi sessions and branches only in the same physical cwd", async () => {
+  const workspace = isolatedWorkspace();
+  const a = harness("on", "off", "same", "20", undefined, workspace);
+  const b = harness("on", "off", "same", "20", undefined, workspace);
+  const elsewhere = harness("on", "off", "same", "20", undefined, { ...workspace, cwd: isolatedWorkspace().cwd });
+  a.start();
+  b.start();
+  elsewhere.start();
+  await a.command("rules add Shared directory rule");
+  assert.match(a.context().messages[0].sections[SESSION_RULE_SECTION], /Shared directory rule/);
+  assert.match(b.context().messages[0].sections[SESSION_RULE_SECTION], /Shared directory rule/);
+  assert.equal(elsewhere.context(), undefined);
+
+  a.fire("session_tree");
+  a.start();
+  assert.match(a.context().messages[0].sections[SESSION_RULE_SECTION], /Shared directory rule/);
+  const newSession = harness("on", "off", "same", "20", undefined, workspace);
+  newSession.start();
+  assert.match(newSession.context().messages[0].sections[SESSION_RULE_SECTION], /Shared directory rule/);
+  await b.command(`rules drop ${readDirectoryRules(workspace.cwd).rules[0].id}`);
+  assert.equal(a.context(), undefined);
+  assert.equal(newSession.context(), undefined);
+});
+
+test("old private rules remain branch-scoped and are never promoted into the shared file", async () => {
+  const workspace = isolatedWorkspace();
+  const legacy = harness("on", "off", "same", "20", undefined, workspace);
+  const other = harness("on", "off", "same", "20", undefined, workspace);
+  const id = "r-123456ab";
+  legacy.entries.push({ type: "custom", customType: SESSION_RULE_ENTRY, data: { operation: "add", revision: "legacy-v1", id, text: "Private legacy rule" } });
+  await legacy.command("rules add Public to this directory");
+  assert.doesNotMatch(JSON.stringify(readDirectoryRules(workspace.cwd)), /Private legacy rule/);
+  legacy.start();
+  other.start();
+  assert.match(legacy.context().messages[0].sections[SESSION_RULE_SECTION], /Private legacy rule/);
+  assert.doesNotMatch(other.context().messages[0].sections[SESSION_RULE_SECTION], /Private legacy rule/);
+  await legacy.command(`rules drop ${id}`);
+  assert.equal(legacy.entries.at(-1)!.data.operation, "drop");
+  legacy.fire("session_start");
+  legacy.start();
+  assert.doesNotMatch(legacy.context().messages[0].sections[SESSION_RULE_SECTION], /Private legacy rule/);
+  assert.match(other.context().messages[0].sections[SESSION_RULE_SECTION], /Public to this directory/);
+});
+
+test("hand edits require explicit reload; approved changes apply to other open sessions", async () => {
+  const workspace = isolatedWorkspace();
+  const h = harness("on", "off", "same", "20", undefined, workspace);
+  const peer = harness("on", "off", "same", "20", undefined, workspace);
+  const id = "r-01234567";
+  editDirectoryRules(workspace.cwd, [{ id, text: "Unapproved copied rule" }]);
+  h.start();
+  peer.start();
+  assert.equal(h.context(), undefined);
+  assert.equal(peer.context(), undefined);
+  await h.command("rules add Must not overwrite a manually edited file");
+  assert.match(h.notices.at(-1)!, /尚未确认的修改/);
+  await h.command("rules reload");
+  assert.match(h.context().messages[0].sections[SESSION_RULE_SECTION], /Unapproved copied rule/);
+  assert.match(peer.context().messages[0].sections[SESSION_RULE_SECTION], /Unapproved copied rule/);
+  editDirectoryRules(workspace.cwd, [{ id, text: "Edited manually" }]);
+  assert.match(peer.context().messages[0].sections[SESSION_RULE_SECTION], /Unapproved copied rule/);
+  const fresh = harness("on", "off", "same", "20", undefined, workspace);
+  fresh.start();
+  assert.equal(fresh.context(), undefined);
+  await h.command("rules reload");
+  assert.match(peer.context().messages[0].sections[SESSION_RULE_SECTION], /Edited manually/);
+  editDirectoryRules(workspace.cwd, []);
+  await h.command("rules reload");
+  assert.equal(peer.context(), undefined);
+
+  rmSync(join(workspace.cwd, DIRECTORY_RULE_FILE));
+  await h.command("rules reload");
+  assert.deepEqual(readDirectoryRules(workspace.cwd).rules, []);
+  assert.equal(h.context(), undefined);
+});
+
+test("feedback off retains manually added rules but does not inject them", async () => {
+  const h = harness("off");
+  await h.command("rules add Only active while feedback is on");
+  h.start();
+  assert.equal(h.context(), undefined);
+  h.fire("agent_settled", { aborted: false });
+  await h.command("rules");
+  assert.match(h.notices.at(-1)!, /Only active while feedback is on/);
+  await h.command("on");
+  h.start();
+  assert.match(h.context().messages[0].sections[SESSION_RULE_SECTION], /Only active while feedback is on/);
+});
+
+test("external reviews omit rule text and possible assistant echoes unless the exact target opted in", async () => {
+  for (const target of [undefined, "magpie/other", "same", "magpie/flash"]) {
+    const h = harness("on", "same", "same", "2", target);
+    await h.command("rules add Session sensitive marker");
+    const [rule] = readDirectoryRules(h.ctx.cwd).rules;
+    h.start();
+    h.assistant("Echo of Session sensitive marker");
+    h.call();
+    h.call();
+    await h.flush();
+    assert.equal(h.requests.length, 1);
+    const payload = JSON.parse(h.requests[0].context.messages[0].content);
+    assert.equal(payload.evidence.some((e: any) => e.reply), false);
+    assert.match(h.requests[0].context.systemPrompt, /用户当前直接、明确的要求优先于目录规则/);
+    assert.equal(payload.sessionRules, undefined);
+    if (target === "magpie/flash") assert.deepEqual(payload.directoryRules, [rule]);
+    else {
+      assert.equal(payload.directoryRules, undefined);
+      assert.doesNotMatch(JSON.stringify(payload), /Session sensitive marker/);
+    }
+    // Revocation does not make an assistant's recollection of the rule exportable again.
+    await h.command(`rules drop ${rule.id}`);
+    h.context();
+    h.assistant("Prior Session sensitive marker");
+    h.call();
+    h.call();
+    await h.flush();
+    assert.equal(h.requests.length, 2);
+    assert.doesNotMatch(h.requests[1].context.messages[0].content, /Session sensitive marker/);
+  }
+});
+
+test("confirmed opt-in can review active session rules even without any global file", async () => {
+  for (const target of [undefined, "other/reviewer"]) {
+    const h = harness("on", "other/reviewer", "same", "1", target);
+    await h.command("rules add Keep the file unchanged");
+    h.fire("input", { source: "interactive" });
+    h.fire("before_agent_start", { messageType: "user", systemPromptOptions: { sections: {}, contextFiles: [] } });
+    h.call();
+    await h.flush();
+    assert.equal(h.requests.length, target ? 1 : 0);
+    if (target) assert.equal(JSON.parse(h.requests[0].context.messages[0].content).directoryRules[0].text, "Keep the file unchanged");
+  }
+});
+
+test("a rule change cancels in-flight reviews and reviews only a fresh window after the next model request", async () => {
+  const h = harness("on", "same", "same", "2", "magpie/flash");
+  let release!: (value: any) => void;
+  const realStream = h.ctx.modelRegistry.streamSimple;
+  const signals: AbortSignal[] = [];
+  (h.ctx.modelRegistry as any).streamSimple = (model: any, context: any, opts: any) => {
+    signals.push(opts.signal);
+    if (signals.length !== 1) return realStream(model, context, opts);
+    return { result: () => new Promise(resolve => { release = resolve; }) };
+  };
+  await h.command("rules add Old rule");
+  h.start();
+  h.call(true);
+  h.call(true);
+  assert.equal(signals.length, 1);
+  await h.command(`rules drop ${readDirectoryRules(h.ctx.cwd).rules[0].id}`);
+  await h.command("rules add New rule");
+  assert.equal(signals[0].aborted, true);
+  // The previous model/tool batch may still finish, but its actions are not reviewed under the new rule.
+  h.call(true);
+  assert.equal(signals.length, 1);
+  const stale = { stopReason: "stop", content: [{ type: "text", text: JSON.stringify({ score: 84, reason: "obsolete", findings: [{ rule: "Old rule", evidence: "stale", action: "obsolete" }] }) }] };
+  release(stale);
+  await h.flush();
+  assert.doesNotMatch(JSON.stringify(h.context().messages), /obsolete|Old rule/);
+  h.call(true);
+  h.call(true);
+  await h.flush();
+  assert.equal(h.requests.length, 1);
+  const payload = JSON.parse(h.requests[0].context.messages[0].content);
+  assert.deepEqual(payload.evidence.map((event: any) => event.operation), [4, 5]);
+  assert.deepEqual(payload.directoryRules.map((r: any) => r.text), ["New rule"]);
+  const feedback = JSON.stringify(h.context().messages);
+  assert.match(feedback, /本轮快照的工具证据：第 4–5 次实际操作/);
+  assert.doesNotMatch(feedback, /obsolete|Old rule|第 3–5 次/);
+  h.fire("agent_settled", { aborted: false });
+  assert.deepEqual(h.entries.at(-1)!.data.judgments.map((r: any) => r.status), ["superseded", "ok"]);
+});
+
+test("ready and post-settlement reviews from a prior rules revision are not delivered", async () => {
+  const h = harness("on", "same", "same", "1");
+  await h.command("rules add Rule pending repeal");
+  h.start();
+  h.call(true);
+  await h.flush();
+  h.fire("agent_settled", { aborted: false });
+  assert.equal(h.entries.at(-1)!.data.judgments[0].delivered, false);
+
+  await h.command(`rules drop ${readDirectoryRules(h.ctx.cwd).rules[0].id}`);
+  h.start();
+  assert.equal(h.context(), undefined);
+  h.call(true);
+  await h.flush();
+  await h.command("rules add Replacement");
+  const result = h.context();
+  assert.match(result.messages[0].sections[SESSION_RULE_SECTION], /Replacement/);
+  assert.doesNotMatch(JSON.stringify(result.messages), /行为纠偏|历史纠偏|评审回执|Rule pending repeal/);
 });
