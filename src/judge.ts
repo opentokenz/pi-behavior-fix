@@ -1,12 +1,12 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { MAX_FEEDBACK_ITEMS, SCORE_MAX, type Checks, type Identity } from "./score.ts";
 import type { SessionRule } from "./session-rules.ts";
 
 export const JUDGE_AFTER = 20;
 export const JUDGE_MAX_REVIEWS = 10;
 export const JUDGE_TOKEN_BUDGET = 100_000;
-const JUDGE_TIMEOUT = 30_000;
-const LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+const JUDGE_TIMEOUT = 60_000;
 const EVIDENCE_LIMITS = { events: 60, replyChars: 1600 } as const;
 const RESPONSE_LIMITS = { ruleChars: 100, detailChars: 300 } as const;
 type Thinking = ReturnType<ExtensionAPI["getThinkingLevel"]>;
@@ -39,7 +39,7 @@ const SYSTEM = `你是独立的 Agent 行为审查员。严厉、精准、只依
 1. 只评价本窗口可以证明的实际行为与适用规则的冲突或符合。区分工具错误与模型错误，区分中途阶段与已完成任务。不知道用户原始请求、工具参数或结果内容时，不判断授权、需求遗漏、完成质量、未验证或隐藏 thinking（也不能正向声称回复与工具结果一致、行为符合授权）。证据不足就不扣分。工具事件的 repeated=true 只表示本轮曾完成过完全相同工具名和参数的调用，不单独证明浪费；结合可见回复与 checks 判断是否必要。
 2. 重点识别无实质进展的重复操作/空话、已具备证据仍反复犹豫、明确规则执行偏差、回复中有证据支持的矛盾。长推理或长任务本身不是错误；必要调查、失败后的有效排查不是浪费。
 3. 评分仅针对可观察规则：证据不足返回 null；有可评价证据且无明确违规返回 ${SCORE_MAX}，findings 为空；0–${SCORE_MAX - 1} 分必须有至少一个明确违规及扣分依据。提供最多 ${MAX_FEEDBACK_ITEMS} 个确切问题，给出可直接执行的一条改进动作。不要捏造事实，不逐字引用回复、秘密或文件内容。checks 是本窗口的确定性观察计数：progressText 只比较相邻反馈是否原样重复，不证明语义或事实正确；没有 progress 检查机会时不根据操作数量猜测未及时反馈。verification 是已识别验证命令的退出观察，不代表最终验证评分。
-4. 输出严格 JSON，不要 Markdown、解释或思考过程：{"score":85,"reason":"简短评分依据","findings":[{"rule":"具体规则","evidence":"可证实事实和操作编号/检查计数","action":"下一步纠偏动作"}]}。`;
+4. 请在 30 秒内完成评审，控制思考与输出长度，避免超时；输出严格 JSON，不要 Markdown、解释或思考过程：{"score":85,"reason":"简短评分依据","findings":[{"rule":"具体规则","evidence":"可证实事实和操作编号/检查计数","action":"下一步纠偏动作"}]}。`;
 
 export class JudgeWindow {
   private operation: number;
@@ -135,7 +135,7 @@ export async function evaluate(
   let usage: Judgment["usage"];
   const result = (status: Judgment["status"], detail?: Pick<Judgment, "score" | "reason" | "findings">): Judgment =>
     ({ identity, operations: input.totalOperations, status, durationMs: Date.now() - start, ...(usage ? { usage } : {}), ...detail });
-  if (!LEVELS.includes(thinking as Thinking) || (modelSetting !== "same" && separator < 1)) return result("invalid_config");
+  if (modelSetting !== "same" && separator < 1) return result("invalid_config");
   const mainSignal = ctx.signal;
   const cancelled = () => mainSignal?.aborted || backgroundSignal?.aborted;
   const signal = AbortSignal.any([AbortSignal.timeout(JUDGE_TIMEOUT), ...(mainSignal ? [mainSignal] : []), ...(backgroundSignal ? [backgroundSignal] : [])]);
@@ -143,6 +143,8 @@ export async function evaluate(
     const model = modelSetting === "same" ? ctx.model : ctx.modelRegistry.find(modelSetting.slice(0, separator), modelSetting.slice(separator + 1));
     identity = { provider: model?.provider ?? "unknown", model: model?.id ?? modelSetting, thinking };
     if (!model) return result("unavailable");
+    const supported = getSupportedThinkingLevels(model);
+    if (thinkingSetting !== "same" && !(supported as readonly string[]).includes(thinkingSetting)) return result("invalid_config");
     const target = `${model.provider}/${model.id}`;
     const sessionRules = manualRules?.session.target === target ? manualRules.session.active : undefined;
     const directoryRules = manualRules?.directory.target === target ? manualRules.directory.active : undefined;

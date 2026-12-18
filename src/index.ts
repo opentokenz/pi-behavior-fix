@@ -2,7 +2,9 @@ import { randomUUID } from "node:crypto";
 import { basename, dirname, resolve } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { confirmationsInPayload, formatCorrectionNotice, type LiveCorrection } from "./correction-notice.ts";
+import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { evaluate, formatJudgment, JudgeWindow, JUDGE_AFTER, JUDGE_MAX_REVIEWS, JUDGE_TOKEN_BUDGET, type JudgeInput, type Judgment } from "./judge.ts";
+import { JudgeConfigStore, validJudgeModel, validJudgeThinking } from "./judge-config.ts";
 import { DIRECTORY_RULE_FILE, DirectoryRuleStore, type DirectoryRuleSnapshot } from "./directory-rules.ts";
 import { Observer } from "./observer.ts";
 import { ProgressGate } from "./progress-gate.ts";
@@ -24,6 +26,8 @@ type RunSession = {
   judgeThreshold?: number;
   judgeMaxReviews?: number;
   judgeTokenBudget?: number;
+  judgeModel: string;
+  judgeThinking: string;
   judgeLaunched: number;
   judgeTokens: number;
   judgeSkippedBusy: number;
@@ -50,6 +54,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerFlag("behavior-judge-directory-rules", { type: "string", description: "Opt in to sharing approved directory rules with this exact evaluator provider/model-id (default: no sharing)" });
   pi.registerFlag("behavior-verify-commands", { type: "string", default: "", description: "Comma-separated literal command prefixes treated as project verification commands (optional)" });
   const directoryStore = new DirectoryRuleStore(getAgentDir());
+  const judgeConfigStore = new JudgeConfigStore(getAgentDir());
   let directoryState: { cwd: string; snapshot: DirectoryRuleSnapshot; notice?: string } | undefined;
   let listedRules: { cwd: string; revision?: string; ids: string[] } | undefined;
   let run: RunSession | undefined;
@@ -81,7 +86,7 @@ export default function (pi: ExtensionAPI) {
     try {
       const disk = directoryStore.inspect(ctx.cwd);
       if (disk.snapshot) return setDirectory(ctx, disk.snapshot);
-      const notice = disk.pending ? "目录规则文件有尚未确认的内容；核对后执行 /score rules reload。" : undefined;
+      const notice = disk.pending ? "目录规则文件有尚未确认的内容；核对后执行 /b-fix reload。" : undefined;
       return setDirectory(ctx, previous ?? { rules: [], revision: disk.knownRevision ? `unloaded:${disk.knownRevision}` : undefined }, notice);
     } catch (error) {
       const notice = error instanceof Error ? error.message : "无法读取目录规则文件。";
@@ -127,7 +132,7 @@ export default function (pi: ExtensionAPI) {
     current.pending++;
     current.judgeLaunched++;
     backgroundRuns.add(current);
-    void evaluate(ctx, pi.getThinkingLevel(), String(pi.getFlag("behavior-judge-model") ?? "same"), String(pi.getFlag("behavior-judge-thinking") ?? "same"), current.globalRules, input, current.controller.signal, manualRules).then(result => {
+    void evaluate(ctx, pi.getThinkingLevel(), current.judgeModel, current.judgeThinking, current.globalRules, input, current.controller.signal, manualRules).then(result => {
       current.pending--;
       current.judgeTokens += result.usage?.totalTokens ?? 0;
       if (!current.pending) backgroundRuns.delete(current);
@@ -143,7 +148,7 @@ export default function (pi: ExtensionAPI) {
         pi.appendEntry(JUDGE_ENTRY, { runId: current.id, judgment: review });
       }
       if (review.status !== "ok" && review.status !== "superseded" && current.feedbackEnabled) {
-        try { ctx.ui.notify(`外部评审未返回有效结果（${review.status}）；主任务不受影响，可用 /score 查看。`, "warning"); } catch { /* failure notice is best-effort */ }
+        try { ctx.ui.notify(`外部评审未返回有效结果（${review.status}）；主任务不受影响，可用 /b-fix status 查看。`, "warning"); } catch { /* failure notice is best-effort */ }
       }
       if (run === current) drainJudgeQueue(current);
     }).catch(() => {
@@ -211,6 +216,17 @@ export default function (pi: ExtensionAPI) {
     return pi.getFlag("behavior-fix") !== "off";
   }
 
+  function judgeSettings() {
+    const flagModel = String(pi.getFlag("behavior-judge-model") ?? "same");
+    const flagThinking = String(pi.getFlag("behavior-judge-thinking") ?? "same");
+    let stored: Partial<{ model: string; thinking: string }> | undefined;
+    try { stored = judgeConfigStore.read(); } catch { stored = undefined; }
+    return {
+      model: flagModel !== "same" ? flagModel : stored?.model ?? flagModel,
+      thinking: flagThinking !== "same" ? flagThinking : stored?.thinking ?? flagThinking,
+    };
+  }
+
   pi.on("input", event => {
     // A steer delivered inside the current run is part of that observation, not a new round.
     if (event.streamingBehavior !== "steer") extensionInput = event.source === "extension";
@@ -226,6 +242,7 @@ export default function (pi: ExtensionAPI) {
     const verifyCommands = String(pi.getFlag("behavior-verify-commands") ?? "").split(",").map(command => command.trim()).filter(command => command && !/[\u0000-\u001f\u007f]/.test(command));
     const observer = new Observer(identity(ctx), ctx.cwd, new Set(pi.getAllTools().filter(t => t.sourceInfo.source === "builtin" && t.sourceInfo.path === `builtin:${t.name}`).map(t => t.name)), verifyCommands);
     const progress = new ProgressGate();
+    const judge = judgeSettings();
     run = {
       id: randomUUID(),
       controller: new AbortController(),
@@ -236,6 +253,8 @@ export default function (pi: ExtensionAPI) {
       judgeTokens: 0,
       judgeSkippedBusy: 0,
       judgeSkippedBudget: 0,
+      judgeModel: judge.model,
+      judgeThinking: judge.thinking,
       rulesRevision: refreshDirectory(ctx).revision,
       globalRules: "",
       judgments: [],
@@ -244,7 +263,7 @@ export default function (pi: ExtensionAPI) {
       progress,
     };
     const current = run;
-    if (current.feedbackEnabled && pi.getFlag("behavior-judge-model") !== "off") {
+    if (current.feedbackEnabled && current.judgeModel !== "off") {
       const threshold = Number(pi.getFlag("behavior-judge-after") ?? JUDGE_AFTER);
       const maxReviews = Number(pi.getFlag("behavior-judge-max-reviews") ?? JUDGE_MAX_REVIEWS);
       const tokenBudget = Number(pi.getFlag("behavior-judge-token-budget") ?? JUDGE_TOKEN_BUDGET);
@@ -453,29 +472,114 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_start", resetObservation);
   pi.on("session_tree", resetObservation);
 
-  pi.registerCommand("score", {
-    description: "Show behavior-fix feedback, toggle feedback, or manage /score rules",
+  function judgeModelChoices(ctx: ExtensionContext, current: string) {
+    const choices = [
+      { value: "same", label: `same（跟随主模型${current === "same" ? " · 当前" : ""}）` },
+      { value: "off", label: `off（关闭外部评审${current === "off" ? " · 当前" : ""}）` },
+    ];
+    const models = ctx.scopedModels.length ? ctx.scopedModels.map(entry => entry.model) : ctx.modelRegistry.getAvailable();
+    const seen = new Set(["same", "off"]);
+    for (const model of models) {
+      const value = `${model.provider}/${model.id}`;
+      if (seen.has(value)) continue;
+      seen.add(value);
+      const name = model.name && model.name !== model.id ? ` · ${model.name}` : "";
+      choices.push({ value, label: `${value}${name}${value === current ? " · 当前" : ""}` });
+    }
+    if (validJudgeModel(current) && !seen.has(current)) choices.push({ value: current, label: `${current}（当前）` });
+    return choices;
+  }
+
+  async function chooseJudgeModel(ctx: ExtensionContext, current: string) {
+    const choices = judgeModelChoices(ctx, current);
+    const selected = await ctx.ui.select(`选择外部评审模型（当前：${current}）`, choices.map(choice => choice.label));
+    return choices.find(choice => choice.label === selected)?.value;
+  }
+
+  function judgeThinkingChoices(ctx: ExtensionContext, modelSetting: string, current: string) {
+    const separator = modelSetting.indexOf("/");
+    const model = modelSetting === "same" ? ctx.model
+      : separator > 0 ? ctx.modelRegistry.find(modelSetting.slice(0, separator), modelSetting.slice(separator + 1)) : undefined;
+    const levels = model ? getSupportedThinkingLevels(model) : [];
+    return [
+      { value: "same", label: `same（跟随主会话${current === "same" ? " · 当前" : ""}）` },
+      ...levels.map(level => ({ value: level, label: `${level}${level === current ? " · 当前" : ""}` })),
+    ];
+  }
+
+  async function chooseJudgeThinking(ctx: ExtensionContext, modelSetting: string, current: string) {
+    const choices = judgeThinkingChoices(ctx, modelSetting, current);
+    const selected = await ctx.ui.select(`选择外部评审 thinking（当前：${current}）`, choices.map(choice => choice.label));
+    return choices.find(choice => choice.label === selected)?.value;
+  }
+
+  pi.registerCommand("b-fix", {
+    description: "Show behavior-fix status, select review model, toggle feedback, or manage rules",
     handler: async (args, ctx) => {
       const input = args.trim();
-      const rulesCommand = /^rules(?:\s+(\S+)(?:\s+([\s\S]*))?)?$/i.exec(input);
-      if (rulesCommand) {
-        const rules = refreshDirectory(ctx);
-        const action = rulesCommand[1]?.toLowerCase();
-        const value = rulesCommand[2]?.trim() ?? "";
-        const usage = "用法：/score rules | /score rules add <规则> | /score rules drop <序号或 ID> | /score rules reload";
-        if ((!action || action === "help") && !value) {
-          listedRules = { cwd: ctx.cwd, revision: rules.directoryRevision, ids: rules.directory.map(rule => rule.id) };
-          const list = rules.directory.map((rule, index) => `${index + 1}. ${rule.text}`).join("\n");
-          const legacy = rules.legacy.map(rule => `- ${rule.id}：${rule.text}`).join("\n");
-          ctx.ui.notify([
-            `目录规则：${resolve(ctx.cwd, DIRECTORY_RULE_FILE)}`,
-            list || "没有已确认的目录规则。",
-            ...(legacy ? ["旧会话规则（仅当前分支，未迁入目录）：", legacy] : []),
-            ...(directoryState?.notice ? [directoryState.notice] : []),
-            usage,
-          ].join("\n"), "info");
+      const match = /^(\S+)(?:\s+([\s\S]*))?$/.exec(input);
+      const action = match?.[1]?.toLowerCase() ?? "";
+      const value = match?.[2]?.trim() ?? "";
+      const usage = "用法：/b-fix [status | list | add <规则> | remove <序号或 ID> | reload | model | on | off]";
+      if (action === "on" || action === "off") {
+        if (value) {
+          ctx.ui.notify(usage, "warning");
           return;
         }
+        if (!ctx.isIdle()) {
+          ctx.ui.notify("本轮执行结束后再切换评分反馈。", "warning");
+          return;
+        }
+        pi.appendEntry(SETTING_ENTRY, action === "on");
+        ctx.ui.notify(action === "on" ? "评分反馈、实时进度提醒和外部评审已开启（下次用户消息生效；评审可独立关闭）" : "评分反馈、实时进度提醒、进度拦截及外部评审已关闭，继续记录确定性评分。", "info");
+        return;
+      }
+      if (action === "model") {
+        if (value) {
+          ctx.ui.notify(usage, "warning");
+          return;
+        }
+        if (!ctx.hasUI) {
+          ctx.ui.notify("当前模式不支持交互选择；请在交互终端或 RPC 模式运行 /b-fix model。", "warning");
+          return;
+        }
+        try {
+          const current = judgeSettings();
+          const model = await chooseJudgeModel(ctx, current.model);
+          if (!model) return;
+          let thinking = validJudgeThinking(current.thinking) ? current.thinking : "same";
+          if (model !== "off") {
+            const selected = await chooseJudgeThinking(ctx, model, thinking);
+            if (!selected) return;
+            thinking = selected;
+          }
+          judgeConfigStore.write({ version: 1, model, thinking });
+          ctx.ui.notify(`外部评审已设为模型 ${model}，thinking ${thinking}；全局保存，从下一次用户任务起生效。`, "info");
+        } catch (error) {
+          ctx.ui.notify(error instanceof Error ? error.message : "保存外部评审设置失败。", "warning");
+        }
+        return;
+      }
+      if (action === "list") {
+        if (value) {
+          ctx.ui.notify(usage, "warning");
+          return;
+        }
+        const rules = refreshDirectory(ctx);
+        listedRules = { cwd: ctx.cwd, revision: rules.directoryRevision, ids: rules.directory.map(rule => rule.id) };
+        const list = rules.directory.map((rule, index) => `${index + 1}. ${rule.text}`).join("\n");
+        const legacy = rules.legacy.map(rule => `- ${rule.id}：${rule.text}`).join("\n");
+        ctx.ui.notify([
+          `目录规则：${resolve(ctx.cwd, DIRECTORY_RULE_FILE)}`,
+          list || "没有已确认的目录规则。",
+          ...(legacy ? ["旧会话规则（仅当前分支，未迁入目录）：", legacy] : []),
+          ...(directoryState?.notice ? [directoryState.notice] : []),
+          usage,
+        ].join("\n"), "info");
+        return;
+      }
+      if (action === "add" || action === "remove" || action === "reload") {
+        const rules = refreshDirectory(ctx);
         try {
           if (action === "reload" && !value) {
             const snapshot = directoryStore.update(ctx.cwd);
@@ -487,16 +591,16 @@ export default function (pi: ExtensionAPI) {
             setDirectory(ctx, snapshot);
             const position = snapshot.rules.findIndex(rule => rule.text === value) + 1;
             ctx.ui.notify(`目录规则已保存为第 ${position} 条。${feedbackEnabled(ctx) ? "从下一次模型请求起适用，不中断正在执行的操作。" : "本会话反馈已关闭。"}`, "info");
-          } else if (action === "drop" || action === "revoke") {
+          } else if (action === "remove" && value) {
             const after = "后续请求不再注入该规则，不会撤回已经发出的请求。";
             if (/^\d+$/.test(value)) {
               const view = listedRules;
               if (!view?.revision || view.cwd !== ctx.cwd || view.revision !== rules.directoryRevision) {
-                throw new Error("目录规则列表尚未查看或已经变化；先运行 /score rules 再按显示的序号撤销。");
+                throw new Error("目录规则列表尚未查看或已经变化；先运行 /b-fix list 再按显示的序号撤销。");
               }
               const position = Number(value);
               const id = view.ids[position - 1];
-              if (!id) throw new Error("没有这个目录规则序号；用 /score rules 查看。");
+              if (!id) throw new Error("没有这个目录规则序号；用 /b-fix list 查看。");
               setDirectory(ctx, directoryStore.update(ctx.cwd, { operation: "drop", id, expectedRevision: view.revision }));
               ctx.ui.notify(`已撤销目录规则第 ${position} 条；${after}`, "info");
             } else {
@@ -508,7 +612,7 @@ export default function (pi: ExtensionAPI) {
                 changeSessionRule(ctx, { operation: "drop", revision: randomUUID(), id });
                 ctx.ui.notify(`已撤销旧会话规则 ${id}；${after}`, "info");
               } else {
-                throw new Error("没有找到此有效规则；用 /score rules 查看。");
+                throw new Error("没有找到此有效规则；用 /b-fix list 查看。");
               }
             }
           } else {
@@ -519,21 +623,12 @@ export default function (pi: ExtensionAPI) {
         }
         return;
       }
-      const command = input.toLowerCase();
-      if (command === "on" || command === "off") {
-        if (!ctx.isIdle()) {
-          ctx.ui.notify("本轮执行结束后再切换评分反馈。", "warning");
-          return;
-        }
-        pi.appendEntry(SETTING_ENTRY, command === "on");
-        ctx.ui.notify(command === "on" ? "评分反馈、实时进度提醒和外部评审已开启（下次用户消息生效；评审可独立关闭）" : "评分反馈、实时进度提醒、进度拦截及外部评审已关闭，继续记录确定性评分。", "info");
+      if (action && !(action === "status" && !value)) {
+        ctx.ui.notify(usage, "warning");
         return;
       }
-      if (command) {
-        ctx.ui.notify("用法：/score [on|off|rules]", "warning");
-        return;
-      }
-      ctx.ui.notify(`反馈：${feedbackEnabled(ctx) ? "on" : "off"}\n${formatReport(history(ctx))}`, "info");
+      const review = judgeSettings();
+      ctx.ui.notify(`反馈：${feedbackEnabled(ctx) ? "on" : "off"}\n外部评审：${review.model}（thinking：${review.thinking}）\n${formatReport(history(ctx))}`, "info");
     },
   });
 }

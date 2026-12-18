@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, openSync, realpathSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
+import { atomicWrite, privateDirectory, readPrivate } from "./private-files.ts";
 import { SESSION_RULE_LIMIT, SESSION_RULE_TEXT_LIMIT, validRuleText, type SessionRule } from "./session-rules.ts";
 
 const RULE_DIR = ".pi-behavior-fix";
@@ -8,9 +9,7 @@ const RULE_NAME = "rules.md";
 export const DIRECTORY_RULE_FILE = `${RULE_DIR}/${RULE_NAME}`;
 const TRUST_DIR = "behavior-fix-markdown-trust";
 const RULE_MAX_BYTES = 96 * 1024;
-const owner = process.getuid?.();
 
-function absent(error: unknown) { return (error as NodeJS.ErrnoException)?.code === "ENOENT"; }
 function hash(text: string) { return createHash("sha256").update(text).digest("hex"); }
 
 export type DirectoryRuleSnapshot = { rules: readonly SessionRule[]; revision?: string };
@@ -18,63 +17,6 @@ type DirectoryRuleChange =
   | { operation: "add"; text: string }
   | { operation: "drop"; id: string; expectedRevision?: string };
 type Approval = { version: 2; digest: string; revision: string };
-
-function privateDirectory(path: string, create: boolean) {
-  if (create) {
-    try { mkdirSync(path, { mode: 0o700 }); } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
-    }
-  }
-  try {
-    const stat = lstatSync(path);
-    if (!stat.isDirectory() || stat.isSymbolicLink() || (owner !== undefined && (stat.uid !== owner || (stat.mode & 0o077) !== 0))) {
-      throw new Error("规则和信任目录必须是本人拥有的私有目录（macOS/Linux: 0700）；不支持符号链接。");
-    }
-    return stat;
-  } catch (error) {
-    if (absent(error)) return undefined;
-    throw error;
-  }
-}
-
-// Fixed filenames under verified private directories. Do not open a symlink, special file or multiply linked file.
-function readPrivate(dir: string, filename: string, limit: number): string | undefined {
-  const parent = privateDirectory(dir, false);
-  if (!parent) return undefined;
-  const path = join(dir, filename);
-  let before;
-  try { before = lstatSync(path); } catch (error) {
-    if (absent(error)) return undefined;
-    throw error;
-  }
-  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 ||
-      (owner !== undefined && (before.uid !== owner || (before.mode & 0o022) !== 0))) {
-    throw new Error("规则或信任文件必须是本人拥有、不能由其他用户写入的普通文件；不支持链接。");
-  }
-  if (before.size > limit) throw new Error("规则或信任文件过大。");
-  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
-  try {
-    const current = fstatSync(fd);
-    const currentParent = privateDirectory(dir, false);
-    if (!current.isFile() || current.nlink !== 1 || current.ino !== before.ino || current.dev !== before.dev ||
-        currentParent?.ino !== parent.ino || currentParent.dev !== parent.dev) {
-      throw new Error("读取期间规则文件或目录发生变化，请重试。");
-    }
-    const buffer = Buffer.alloc(limit + 1);
-    let size = 0;
-    for (;;) {
-      const count = readSync(fd, buffer, size, buffer.length - size, null);
-      size += count;
-      if (size > limit) throw new Error("规则或信任文件过大。");
-      if (!count) break;
-    }
-    const end = fstatSync(fd);
-    if (end.size !== current.size || end.mtimeMs !== current.mtimeMs) throw new Error("读取期间规则文件发生变化，请重试。");
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer.subarray(0, size));
-  } finally {
-    closeSync(fd);
-  }
-}
 
 export function directoryRuleId(text: string) {
   // Directory IDs are internal content anchors, never Markdown syntax.
@@ -115,20 +57,6 @@ function readApproval(dir: string, name: string): Approval | undefined {
   throw new Error("本机规则信任记录无效；未加载未经确认的内容。");
 }
 
-function atomicWrite(dir: string, filename: string, content: string, verify?: () => void) {
-  const tmp = join(dir, ".tmp-" + randomUUID());
-  const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
-  let renamed = false;
-  try {
-    try { writeFileSync(fd, content, "utf-8"); fsyncSync(fd); } finally { closeSync(fd); }
-    verify?.();
-    renameSync(tmp, join(dir, filename));
-    renamed = true;
-  } finally {
-    if (!renamed) unlinkSync(tmp);
-  }
-}
-
 export class DirectoryRuleStore {
   private readonly agentDir: string;
   constructor(agentDir: string) { this.agentDir = agentDir; }
@@ -166,7 +94,7 @@ export class DirectoryRuleStore {
       const digest = hash(JSON.stringify(rules));
       const approved = !!old && previous !== undefined && old.digest === digest;
       if (change && !approved && (old || previous !== undefined)) {
-        throw new Error("rules.md 有尚未确认的修改；核对文件后先运行 /score rules reload。");
+        throw new Error("rules.md 有尚未确认的修改；核对文件后先运行 /b-fix reload。");
       }
       let replacement = previous ?? "# 目录规则\n";
       if (change?.operation === "add") {
@@ -179,10 +107,10 @@ export class DirectoryRuleStore {
         }
       } else if (change?.operation === "drop") {
         if (change.expectedRevision !== undefined && old?.revision !== change.expectedRevision) {
-          throw new Error("目录规则列表已变化；先运行 /score rules 再按新序号撤销。");
+          throw new Error("目录规则列表已变化；先运行 /b-fix list 再按新序号撤销。");
         }
         const index = rules.findIndex(rule => rule.id === change.id);
-        if (index === -1) throw new Error("没有找到此有效目录规则；用 /score rules 查看。");
+        if (index === -1) throw new Error("没有找到此有效目录规则；用 /b-fix list 查看。");
         const line = positions[index];
         const bom = line === 0 && previous?.startsWith("\ufeff") ? "\ufeff" : "";
         replacement = bom + lines.filter((_text, i) => i !== line).join("");

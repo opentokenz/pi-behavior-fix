@@ -55,6 +55,6 @@ export function formatCorrectionNotice(corrections: LiveCorrection[]): string | 
     if (details.length) lines.push(formatJudgmentSnapshot(review, { observedOperations }), ...details);
   }
   if (lines.length === 1) return undefined;
-  if (hidden) lines.push(`另有 ${hidden} 项纠偏，结算后可用 /score 查看。`);
+  if (hidden) lines.push(`另有 ${hidden} 项纠偏，结算后可用 /b-fix status 查看。`);
   return lines.join("\n");
 }

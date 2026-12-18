@@ -41,18 +41,30 @@ function harness(flag = "on", judgeModel = "off", judgeThinking = "same", judgeA
   let command: (args: string, ctx: any) => Promise<void>;
   let thinking = "max";
   let idle = true;
+  let selectHandler: (title: string, options: string[]) => string | undefined = () => undefined;
+  const selectCalls: { title: string; options: string[] }[] = [];
   const ctx = {
-    cwd: workspace.cwd, model: { provider: "magpie", id: "flash" },
-    mode: "tui" as "tui" | "rpc", hasUI: true,
+    cwd: workspace.cwd, model: { provider: "magpie", id: "flash", reasoning: true, thinkingLevelMap: { max: "max" } },
+    mode: "tui" as "tui" | "rpc", hasUI: true, scopedModels: [],
     modelRegistry: {
-      find: (provider: string, id: string) => provider === "other" ? { provider, id } : undefined,
+      find: (provider: string, id: string) => provider === "other" ? { provider, id, reasoning: true, thinkingLevelMap: { max: "max" } } : undefined,
+      getAvailable: () => [
+        { provider: "magpie", id: "flash", name: "Flash", reasoning: true, thinkingLevelMap: { max: "max" } },
+        { provider: "other", id: "vendor/model", name: "Vendor Model", reasoning: true, thinkingLevelMap: { max: "max" } },
+      ],
       streamSimple: (model: any, context: any, options: any) => {
         requests.push({ model, context, options });
         return { result: async () => ({ stopReason: "stop", usage: { input: 120, output: 34, cacheRead: 5, cacheWrite: 0, totalTokens: 159 }, content: [{ type: "thinking", thinking: "hidden judge thinking" }, { type: "text", text: response }] }) };
       },
     },
     sessionManager: { getBranch: () => entries },
-    ui: { notify: (text: string) => notices.push(text) },
+    ui: {
+      notify: (text: string) => notices.push(text),
+      select: async (title: string, options: string[]) => {
+        selectCalls.push({ title, options });
+        return selectHandler(title, options);
+      },
+    },
     isIdle: () => idle,
   };
   const priorAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -68,7 +80,7 @@ function harness(flag = "on", judgeModel = "off", judgeThinking = "same", judgeA
       getAllTools: () => ["edit", "bash"].map(name => ({ name, sourceInfo: { source: "builtin", path: `builtin:${name}` } })),
       on: (event: string, fn: any) => handlers.set(event, fn),
       appendEntry: (customType: string, data: any) => entries.push({ type: "custom", customType, data }),
-      registerCommand: (_name: string, def: any) => { command = def.handler; },
+      registerCommand: (name: string, def: any) => { assert.equal(name, "b-fix"); command = def.handler; },
     } as unknown as ExtensionAPI);
   } finally {
     if (priorAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
@@ -102,7 +114,7 @@ function harness(flag = "on", judgeModel = "off", judgeThinking = "same", judgeA
   const assistant = (text = "") => fire("message_end", { message: { role: "assistant", content: [...(text ? [{ type: "text", text }] : [{ type: "thinking" }]), { type: "toolCall" }] } });
   const original = [{ role: "system", content: "", timestamp: 0, sections: { project_context: "GLOBAL RULES: report confirmed progress.\nPRIVATE PROJECT RULES" } }, { role: "toolResult", toolCallId: "1", content: [{ type: "text", text: "actual result" }] }];
   const context = (messages: any[] = original) => fire("context_with_system", { messages });
-  return { entries, notices, requests, flush: () => new Promise<void>(resolve => setImmediate(resolve)), response: (raw: string) => { response = raw; }, start, work, fire, ctx, call, assistant, context, original, thinking: (value: string) => { thinking = value; }, idle: (value: boolean) => { idle = value; }, command: (args: string) => command!(args, ctx) };
+  return { entries, notices, requests, selectCalls, flush: () => new Promise<void>(resolve => setImmediate(resolve)), response: (raw: string) => { response = raw; }, start, work, fire, ctx, call, assistant, context, original, thinking: (value: string) => { thinking = value; }, idle: (value: boolean) => { idle = value; }, onSelect: (handler: (title: string, options: string[]) => string | undefined) => { selectHandler = handler; }, command: (args: string) => command!(args, ctx) };
 }
 
 test("live progress reminds at ten calls, gates after twenty, and preserves the original context", t => {
@@ -154,7 +166,7 @@ test("large fresh batches and nested calls preserve prior reminder semantics", (
   assert.equal(h.call(), undefined);
 });
 
-test("score off disables live reminders and gates, leaving scoring active; extension runs stay unmodified", async () => {
+test("b-fix off disables live reminders and gates, leaving scoring active; extension runs stay unmodified", async () => {
   const h = harness();
   await h.command("off");
   h.start();
@@ -654,7 +666,7 @@ test("an unresponsive evaluator times out quickly and leaves the main request us
   for (let i = 0; i < 20; i++) h.call(true);
   assert.equal(h.context(), undefined);
   await h.flush();
-  assert.equal(timeoutMs, 30_000);
+  assert.equal(timeoutMs, 60_000);
   assert.equal(h.context(), undefined);
   h.fire("agent_settled", { aborted: false });
   assert.equal(h.entries.at(-1)!.data.judgments[0].status, "timeout");
@@ -721,13 +733,52 @@ test("external evaluation allows model and thinking override, and rejects malfor
   await h.flush();
   const result = h.context();
   assert.equal(result.messages[1].content.length, 2); // Only existing progress reminder.
-  assert.deepEqual(h.requests[0].model, { provider: "other", id: "vendor/model" });
+  assert.deepEqual(h.requests[0].model, { provider: "other", id: "vendor/model", reasoning: true, thinkingLevelMap: { max: "max" } });
   assert.equal(h.requests[0].options.reasoning, "low");
   h.fire("agent_settled", { aborted: false });
   assert.equal(h.entries.at(-1)!.data.judgments[0].status, "invalid_response");
 });
 
-test("judge disabled with score off, invalid configuration does not call provider", async () => {
+test("model command selects evaluator model and thinking from Pi models and persists globally", async () => {
+  const workspace = isolatedWorkspace();
+  const h = harness("on", "off", "same", "20", undefined, workspace);
+  h.onSelect((title, options) => {
+    if (title.startsWith("选择外部评审模型")) return options.find(option => option.startsWith("other/vendor/model"));
+    if (title.startsWith("选择外部评审 thinking")) return options.find(option => option.startsWith("low"));
+    return undefined;
+  });
+  await h.command("model");
+  assert.equal(h.selectCalls.length, 2);
+  assert.match(h.selectCalls[0].title, /当前：off/);
+  assert.deepEqual(h.selectCalls[1].options.slice(1), ["off", "minimal", "low", "medium", "high", "max"]);
+  assert.match(h.notices.at(-1)!, /外部评审已设为模型 other\/vendor\/model，thinking low/);
+  const fresh = harness("on", "same", "same", "20", undefined, workspace);
+  fresh.start();
+  for (let i = 0; i < 20; i++) fresh.call();
+  await fresh.flush();
+  assert.deepEqual({ provider: fresh.requests[0].model.provider, id: fresh.requests[0].model.id }, { provider: "other", id: "vendor/model" });
+  assert.equal(fresh.requests[0].options.reasoning, "low");
+  const overridden = harness("on", "same", "high", "20", undefined, workspace);
+  overridden.start();
+  for (let i = 0; i < 20; i++) overridden.call();
+  await overridden.flush();
+  assert.equal(overridden.requests[0].options.reasoning, "high");
+});
+
+test("model command off skips thinking selection and disables global external review", async () => {
+  const workspace = isolatedWorkspace();
+  const h = harness("on", "same", "same", "20", undefined, workspace);
+  h.onSelect((title, options) => title.startsWith("选择外部评审模型") ? options.find(option => option.startsWith("off")) : undefined);
+  await h.command("model");
+  assert.equal(h.selectCalls.length, 1);
+  const fresh = harness("on", "same", "same", "20", undefined, workspace);
+  fresh.start();
+  for (let i = 0; i < 20; i++) fresh.call();
+  await fresh.flush();
+  assert.equal(fresh.requests.length, 0);
+});
+
+test("judge disabled with b-fix off, invalid configuration does not call provider", async () => {
   const off = harness("on", "same");
   await off.command("off");
   off.start();
@@ -873,9 +924,9 @@ test("directory rules can be added and revoked while busy without mutating the t
   const head = { role: "system", content: "base system prompt", sections: { other: "keep" }, timestamp: 0, toolsAdded: [{ name: "real-tool" }] };
   const messages = [head, { role: "user", content: "task" }];
   assert.equal(h.context(messages), undefined);
-  await h.command("rules");
+  await h.command("list");
   assert.match(h.notices.at(-1)!, /没有已确认的目录规则/);
-  await h.command("rules add Keep CAPITALS & avoid </behavior_fix_session_rules>.");
+  await h.command("add Keep CAPITALS & avoid </behavior_fix_session_rules>.");
   const [entry] = readDirectoryRules(h.ctx.cwd).rules;
   assert.equal(h.entries.length, 0);
   assert.match(entry.id, /^r-[a-f0-9]{16}$/);
@@ -893,14 +944,14 @@ test("directory rules can be added and revoked while busy without mutating the t
   assert.deepEqual(head.sections, { other: "keep" });
   assert.equal(result.messages[1], messages[1]);
 
-  await h.command("rules");
+  await h.command("list");
   assert.match(h.notices.at(-1)!, /1\. Keep CAPITALS/);
   assert.doesNotMatch(h.notices.at(-1)!, new RegExp(entry.id));
-  await h.command("rules add Keep CAPITALS & avoid </behavior_fix_session_rules>.");
-  await h.command("rules add bad\u001b[2J");
-  await h.command("rules drop r-deadbeef");
+  await h.command("add Keep CAPITALS & avoid </behavior_fix_session_rules>.");
+  await h.command("add bad\u001b[2J");
+  await h.command("remove r-deadbeef");
   assert.deepEqual(readDirectoryRules(h.ctx.cwd).rules, [entry]);
-  await h.command(`rules revoke ${entry.id}`);
+  await h.command(`remove ${entry.id}`);
   assert.deepEqual(readDirectoryRules(h.ctx.cwd).rules, []);
   assert.equal(h.entries.length, 0);
   assert.equal(h.context(messages), undefined);
@@ -915,7 +966,7 @@ test("directory rules are shared across Pi sessions and branches only in the sam
   a.start();
   b.start();
   elsewhere.start();
-  await a.command("rules add Shared directory rule");
+  await a.command("add Shared directory rule");
   assert.match(a.context().messages[0].sections[SESSION_RULE_SECTION], /Shared directory rule/);
   assert.match(b.context().messages[0].sections[SESSION_RULE_SECTION], /Shared directory rule/);
   assert.equal(elsewhere.context(), undefined);
@@ -926,7 +977,7 @@ test("directory rules are shared across Pi sessions and branches only in the sam
   const newSession = harness("on", "off", "same", "20", undefined, workspace);
   newSession.start();
   assert.match(newSession.context().messages[0].sections[SESSION_RULE_SECTION], /Shared directory rule/);
-  await b.command(`rules drop ${readDirectoryRules(workspace.cwd).rules[0].id}`);
+  await b.command(`remove ${readDirectoryRules(workspace.cwd).rules[0].id}`);
   assert.equal(a.context(), undefined);
   assert.equal(newSession.context(), undefined);
 });
@@ -935,20 +986,20 @@ test("numbered deletion uses only the list the user saw and refuses a changed pe
   const workspace = isolatedWorkspace();
   const a = harness("on", "off", "same", "20", undefined, workspace);
   const b = harness("on", "off", "same", "20", undefined, workspace);
-  await a.command("rules add Alpha");
-  await a.command("rules add Beta");
-  await b.command("rules drop 1");
+  await a.command("add Alpha");
+  await a.command("add Beta");
+  await b.command("remove 1");
   assert.match(b.notices.at(-1)!, /尚未查看/);
-  await b.command("rules");
+  await b.command("list");
   assert.match(b.notices.at(-1)!, /1\. Alpha\n2\. Beta/);
   assert.doesNotMatch(b.notices.at(-1)!, /r-[a-f0-9]{16}/);
   editDirectoryRules(workspace.cwd, ["Beta", "Alpha"]);
-  await a.command("rules reload");
-  await b.command("rules drop 1");
+  await a.command("reload");
+  await b.command("remove 1");
   assert.match(b.notices.at(-1)!, /已经变化/);
   assert.deepEqual(readDirectoryRules(workspace.cwd).rules.map(rule => rule.text), ["Beta", "Alpha"]);
-  await b.command("rules");
-  await b.command("rules drop 1");
+  await b.command("list");
+  await b.command("remove 1");
   assert.deepEqual(readDirectoryRules(workspace.cwd).rules.map(rule => rule.text), ["Alpha"]);
 });
 
@@ -958,13 +1009,13 @@ test("old private rules remain branch-scoped and are never promoted into the sha
   const other = harness("on", "off", "same", "20", undefined, workspace);
   const id = "r-123456ab";
   legacy.entries.push({ type: "custom", customType: SESSION_RULE_ENTRY, data: { operation: "add", revision: "legacy-v1", id, text: "Private legacy rule" } });
-  await legacy.command("rules add Public to this directory");
+  await legacy.command("add Public to this directory");
   assert.doesNotMatch(JSON.stringify(readDirectoryRules(workspace.cwd)), /Private legacy rule/);
   legacy.start();
   other.start();
   assert.match(legacy.context().messages[0].sections[SESSION_RULE_SECTION], /Private legacy rule/);
   assert.doesNotMatch(other.context().messages[0].sections[SESSION_RULE_SECTION], /Private legacy rule/);
-  await legacy.command(`rules drop ${id}`);
+  await legacy.command(`remove ${id}`);
   assert.equal(legacy.entries.at(-1)!.data.operation, "drop");
   legacy.fire("session_start");
   legacy.start();
@@ -981,9 +1032,9 @@ test("hand edits require explicit reload; approved changes apply to other open s
   peer.start();
   assert.equal(h.context(), undefined);
   assert.equal(peer.context(), undefined);
-  await h.command("rules add Must not overwrite a manually edited file");
+  await h.command("add Must not overwrite a manually edited file");
   assert.match(h.notices.at(-1)!, /尚未确认的修改/);
-  await h.command("rules reload");
+  await h.command("reload");
   assert.match(h.context().messages[0].sections[SESSION_RULE_SECTION], /Unapproved copied rule/);
   assert.match(peer.context().messages[0].sections[SESSION_RULE_SECTION], /Unapproved copied rule/);
   editDirectoryRules(workspace.cwd, ["Edited manually"]);
@@ -991,25 +1042,25 @@ test("hand edits require explicit reload; approved changes apply to other open s
   const fresh = harness("on", "off", "same", "20", undefined, workspace);
   fresh.start();
   assert.equal(fresh.context(), undefined);
-  await h.command("rules reload");
+  await h.command("reload");
   assert.match(peer.context().messages[0].sections[SESSION_RULE_SECTION], /Edited manually/);
   editDirectoryRules(workspace.cwd, []);
-  await h.command("rules reload");
+  await h.command("reload");
   assert.equal(peer.context(), undefined);
 
   rmSync(join(workspace.cwd, DIRECTORY_RULE_FILE));
-  await h.command("rules reload");
+  await h.command("reload");
   assert.deepEqual(readDirectoryRules(workspace.cwd).rules, []);
   assert.equal(h.context(), undefined);
 });
 
 test("feedback off retains manually added rules but does not inject them", async () => {
   const h = harness("off");
-  await h.command("rules add Only active while feedback is on");
+  await h.command("add Only active while feedback is on");
   h.start();
   assert.equal(h.context(), undefined);
   h.fire("agent_settled", { aborted: false });
-  await h.command("rules");
+  await h.command("list");
   assert.match(h.notices.at(-1)!, /Only active while feedback is on/);
   await h.command("on");
   h.start();
@@ -1019,7 +1070,7 @@ test("feedback off retains manually added rules but does not inject them", async
 test("external reviews omit rule text and possible assistant echoes unless the exact target opted in", async () => {
   for (const target of [undefined, "magpie/other", "same", "magpie/flash"]) {
     const h = harness("on", "same", "same", "2", target);
-    await h.command("rules add Session sensitive marker");
+    await h.command("add Session sensitive marker");
     const [rule] = readDirectoryRules(h.ctx.cwd).rules;
     h.start();
     h.assistant("Echo of Session sensitive marker");
@@ -1037,7 +1088,7 @@ test("external reviews omit rule text and possible assistant echoes unless the e
       assert.doesNotMatch(JSON.stringify(payload), /Session sensitive marker/);
     }
     // Revocation does not make an assistant's recollection of the rule exportable again.
-    await h.command(`rules drop ${rule.id}`);
+    await h.command(`remove ${rule.id}`);
     h.context();
     h.assistant("Prior Session sensitive marker");
     h.call();
@@ -1051,7 +1102,7 @@ test("external reviews omit rule text and possible assistant echoes unless the e
 test("confirmed opt-in can review active session rules even without any global file", async () => {
   for (const target of [undefined, "other/reviewer"]) {
     const h = harness("on", "other/reviewer", "same", "1", target);
-    await h.command("rules add Keep the file unchanged");
+    await h.command("add Keep the file unchanged");
     h.fire("input", { source: "interactive" });
     h.fire("before_agent_start", { messageType: "user", systemPromptOptions: { sections: {}, contextFiles: [] } });
     h.call();
@@ -1071,13 +1122,13 @@ test("a rule change cancels in-flight reviews and reviews only a fresh window af
     if (signals.length !== 1) return realStream(model, context, opts);
     return { result: () => new Promise(resolve => { release = resolve; }) };
   };
-  await h.command("rules add Old rule");
+  await h.command("add Old rule");
   h.start();
   h.call(true);
   h.call(true);
   assert.equal(signals.length, 1);
-  await h.command(`rules drop ${readDirectoryRules(h.ctx.cwd).rules[0].id}`);
-  await h.command("rules add New rule");
+  await h.command(`remove ${readDirectoryRules(h.ctx.cwd).rules[0].id}`);
+  await h.command("add New rule");
   assert.equal(signals[0].aborted, true);
   // The previous model/tool batch may still finish, but its actions are not reviewed under the new rule.
   h.call(true);
@@ -1102,19 +1153,19 @@ test("a rule change cancels in-flight reviews and reviews only a fresh window af
 
 test("ready and post-settlement reviews from a prior rules revision are not delivered", async () => {
   const h = harness("on", "same", "same", "1");
-  await h.command("rules add Rule pending repeal");
+  await h.command("add Rule pending repeal");
   h.start();
   h.call(true);
   await h.flush();
   h.fire("agent_settled", { aborted: false });
   assert.equal(h.entries.at(-1)!.data.judgments[0].delivered, false);
 
-  await h.command(`rules drop ${readDirectoryRules(h.ctx.cwd).rules[0].id}`);
+  await h.command(`remove ${readDirectoryRules(h.ctx.cwd).rules[0].id}`);
   h.start();
   assert.equal(h.context(), undefined);
   h.call(true);
   await h.flush();
-  await h.command("rules add Replacement");
+  await h.command("add Replacement");
   const result = h.context();
   assert.match(result.messages[0].sections[SESSION_RULE_SECTION], /Replacement/);
   assert.doesNotMatch(JSON.stringify(result.messages), /行为纠偏|历史纠偏|评审回执|Rule pending repeal/);

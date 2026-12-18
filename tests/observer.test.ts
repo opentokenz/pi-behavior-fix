@@ -152,7 +152,7 @@ test("recognized read-only commands preserve verification proof and common proje
   assert.deepEqual(configured.finish().checks.verification, { passed: 1, total: 1 });
 });
 
-test("invalidated verification proof records the operation and cause for /score", () => {
+test("invalidated verification proof records the operation and cause for /b-fix status", () => {
   const h = harness();
   h.assistant("goal");
   for (let i = 0; i < 5; i++) h.tool("read", { path: `src/${i}.ts` });
