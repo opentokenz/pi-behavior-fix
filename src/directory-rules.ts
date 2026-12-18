@@ -3,8 +3,8 @@ import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openS
 import { join } from "node:path";
 import { SESSION_RULE_LIMIT, validRuleText, type SessionRule } from "./session-rules.ts";
 
-export const DIRECTORY_RULE_FILE = ".pi-behavior-score/rules.json";
-const RULE_DIR = ".pi-behavior-score";
+export const DIRECTORY_RULE_FILE = ".pi-behavior-fix/rules.json";
+const RULE_DIR = ".pi-behavior-fix";
 const TRUST_DIR = "behavior-score-directory-trust";
 const RULE_MAX_BYTES = 96 * 1024;
 const owner = process.getuid?.();

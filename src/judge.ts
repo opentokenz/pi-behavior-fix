@@ -202,7 +202,7 @@ export function formatJudgment(judgment: Judgment, delivery: { observedOperation
   if (historical && !findings.length) return undefined;
 
   const kind = historical ? "历史纠偏" : findings.length ? "行为纠偏" : "评审回执";
-  const label = `[pi-behavior-score｜${kind}｜评审快照]`;
+  const label = `[pi-behavior-fix｜${kind}｜评审快照]`;
   const snapshot = formatJudgmentSnapshot(judgment, delivery);
   if (!findings.length) return `${label}\n${snapshot}\n未发现有充分证据支持的违规；继续当前授权任务。`;
   const oneLine = (value: string) => value.replace(/[\r\n\u2028\u2029]+/g, " ").trim();

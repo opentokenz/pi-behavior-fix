@@ -302,7 +302,7 @@ test("external evaluation follows current model and thinking, every 20 actual op
   const first = h.context();
   assert.equal(first.messages[1].content[1].text, [
     "", "",
-    "[pi-behavior-score｜行为纠偏｜评审快照]",
+    "[pi-behavior-fix｜行为纠偏｜评审快照]",
     "本轮快照的工具证据：第 1–20 次实际操作。快照之后的操作未纳入本次评审。",
     "- 规则：进度反馈；证据：明确缺少进度反馈；下一步：报告新发现并继续",
     "先核对当前状态，只修正与本轮有关、有证据且仍存在的问题。如已修正，不要重复操作。",
@@ -391,7 +391,7 @@ test("TUI shows a fresh correction only when present in the request and the main
   beforeRequest(feedback);
   modelStarts();
   assert.deepEqual(h.notices, [[
-    "[pi-behavior-score] 已提醒模型纠偏（尚未确认修正）",
+    "[pi-behavior-fix] 已提醒模型纠偏（尚未确认修正）",
     "本轮快照的工具证据：第 1–2 次实际操作。投递时本轮已完成 5 次实际操作；快照后第 3–5 次未纳入本次评审。",
     "- 规则：进度反馈；证据：明确缺少进度反馈；请模型：报告新发现并继续",
   ].join("\n")]);
@@ -616,7 +616,7 @@ test("a review without findings does not ask the main model to check evidence or
   await h.flush();
   const result = h.context();
   const feedback = result.messages[1].content[1].text;
-  assert.equal(feedback, "\n\n[pi-behavior-score｜评审回执｜评审快照]\n本轮快照的工具证据：第 1–20 次实际操作。快照之后的操作未纳入本次评审。\n未发现有充分证据支持的违规；继续当前授权任务。");
+  assert.equal(feedback, "\n\n[pi-behavior-fix｜评审回执｜评审快照]\n本轮快照的工具证据：第 1–20 次实际操作。快照之后的操作未纳入本次评审。\n未发现有充分证据支持的违规；继续当前授权任务。");
   h.fire("before_provider_request", { payload: { messages: [{ role: "tool", content: feedback }] } });
   h.fire("message_start", { message: { role: "assistant", stopReason: "stop" } });
   assert.equal(h.notices.length, 0);
@@ -698,7 +698,7 @@ test("twentieth operation starts the evaluator even when a user steer is followe
   h.start();
   const next = h.context([{ role: "system", content: "base", timestamp: 0 }, { role: "user", content: "next task", timestamp: 1 }]);
   const historical = next.messages[0].sections.behavior_score_live;
-  assert.match(historical, /\[pi-behavior-score｜历史纠偏｜评审快照\]/);
+  assert.match(historical, /\[pi-behavior-fix｜历史纠偏｜评审快照\]/);
   assert.match(historical, /原任务快照的工具证据：第 1–20 次实际操作。快照之后的操作未纳入本次评审。/);
   assert.match(historical, /证据：缺少反馈；参考做法：及时报告/);
   assert.match(historical, /仅在本轮涉及相同行为时参考，不重新执行原任务。如已修正，不要重复操作/);
@@ -718,7 +718,7 @@ test("a ready evaluator is injected after steering without adding a fake user or
   await h.flush();
   const messages = [...h.original, { role: "user", content: "steer", timestamp: 1 }];
   const result = h.context(messages);
-  assert.match(result.messages[0].sections.behavior_score_live, /\[pi-behavior-score｜行为纠偏｜评审快照\]/);
+  assert.match(result.messages[0].sections.behavior_score_live, /\[pi-behavior-fix｜行为纠偏｜评审快照\]/);
   assert.equal(result.messages[0].sections.project_context, h.original[0].sections!.project_context);
   assert.deepEqual(result.messages.slice(1), messages.slice(1));
   assert.equal(h.context(messages), undefined);
@@ -772,7 +772,7 @@ test("a legacy late review reports only its known endpoint and is sent once afte
   h.start();
   const result = h.context();
   const historical = result.messages[1].content[1].text;
-  assert.match(historical, /\[pi-behavior-score｜历史纠偏｜评审快照\]/);
+  assert.match(historical, /\[pi-behavior-fix｜历史纠偏｜评审快照\]/);
   assert.match(historical, /原任务快照截至第 20 次实际操作；未记录具体工具证据范围/);
   assert.doesNotMatch(historical, /第 1–20 次|投递时本轮/);
   assert.equal(h.context(), undefined);

@@ -36,7 +36,7 @@ function brief(value: string, limit: number): string {
 }
 
 export function formatCorrectionNotice(corrections: LiveCorrection[]): string | undefined {
-  const lines = ["[pi-behavior-score] 已提醒模型纠偏（尚未确认修正）"];
+  const lines = ["[pi-behavior-fix] 已提醒模型纠偏（尚未确认修正）"];
   let shown = 0;
   let hidden = 0;
   for (const { review, observedOperations } of corrections) {

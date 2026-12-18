@@ -48,10 +48,10 @@ export type Report = {
   metrics: { attempted: number; executed: number; notExecuted: number; errors: number; maxGap: number; visibleUpdates: number; durationMs: number; tokens: number; outputTokens: number; knownMutations: number; progressAfter?: number; textChecks?: 1; modelReplyTime?: Timing; toolTime?: Timing; nested?: { attempted: number; executed: number; notExecuted: number; errors: number }; effectiveExecuted?: number; verificationEvidence?: { passed: number; failed: number; unknown: number }; firstMutation?: { elapsedMs: number; topToolsBefore: number; nestedToolsBefore: number; assistantResponses: number; outputTokens: number }; inputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number };
 };
 export const SECTION = "behavior_score";
-export const REPORT_ENTRY = "pi-behavior-score/report-v1";
-export const JUDGE_ENTRY = "pi-behavior-score/late-judgment-v1";
-export const JUDGE_DELIVERY_ENTRY = "pi-behavior-score/judgment-delivery-v1";
-export const SETTING_ENTRY = "pi-behavior-score/feedback-v1";
+export const REPORT_ENTRY = "pi-behavior-fix/report-v1";
+export const JUDGE_ENTRY = "pi-behavior-fix/late-judgment-v1";
+export const JUDGE_DELIVERY_ENTRY = "pi-behavior-fix/judgment-delivery-v1";
+export const SETTING_ENTRY = "pi-behavior-fix/feedback-v1";
 
 export function sameIdentity(a: Identity, b: Identity) {
   return a.provider === b.provider && a.model === b.model && a.thinking === b.thinking;
