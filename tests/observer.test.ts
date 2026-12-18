@@ -4,8 +4,8 @@ import { Observer } from "../src/observer.ts";
 import { aggregate, formatFeedback, formatReport } from "../src/score.ts";
 
 const model = { provider: "magpie", model: "flash", thinking: "max" };
-function harness() {
-  const o = new Observer(model, "/repo", new Set(["read", "edit", "write", "bash"]));
+function harness(verifyCommands: readonly string[] = []) {
+  const o = new Observer(model, "/repo", new Set(["read", "edit", "write", "bash"]), verifyCommands);
   let serial = 0;
   const assistant = (text: string, continuing = true, stopReason = continuing ? "toolUse" : "stop") => o.assistant({ role: "assistant", content: [...(text ? [{ type: "text", text }] : [{ type: "thinking", text: "private" }]), ...(continuing ? [{ type: "toolCall" }] : [])], stopReason, usage: { totalTokens: 5, output: 2 } });
   const tool = (name: string, args: unknown, ok = true, executed = true, parentToolCallId?: string, result?: unknown) => {
@@ -130,6 +130,46 @@ test("thinking and blocked attempts do not count as visible progress or executed
   assert.deepEqual(r.checks.opening, { passed: 0, total: 1 });
   assert.equal(r.metrics.maxGap, 5);
   assert.equal(r.metrics.notExecuted, 6);
+});
+
+test("recognized read-only commands preserve verification proof and common project verifiers are recognized", () => {
+  const h = harness();
+  h.assistant("goal");
+  h.tool("bash", { command: "npm test" });
+  for (const command of ["rg -n 'foo' src tests", "git show --stat HEAD", "git grep -n 'foo' src", "ls -la src", "pwd", "wc -l src/a.ts"]) {
+    h.tool("bash", { command });
+  }
+  assert.deepEqual(h.finish().checks.verification, { passed: 1, total: 1 });
+  const runners = harness();
+  runners.assistant("goal");
+  for (const command of ["bun test", "npx tsc --noEmit -p tsconfig.json", "deno test", "uv run pytest -q", "./gradlew test", "dotnet test"]) {
+    runners.tool("bash", { command });
+  }
+  assert.deepEqual(runners.finish().checks.verification, { passed: 6, total: 6 });
+  const configured = harness(["npm run e2e"]);
+  configured.assistant("goal");
+  configured.tool("bash", { command: "npm run e2e -- --smoke" });
+  assert.deepEqual(configured.finish().checks.verification, { passed: 1, total: 1 });
+});
+
+test("invalidated verification proof records the operation and cause for /score", () => {
+  const h = harness();
+  h.assistant("goal");
+  for (let i = 0; i < 5; i++) h.tool("read", { path: `src/${i}.ts` });
+  h.tool("bash", { command: "npm test" });
+  h.tool("bash", { command: "echo done" });
+  const unknown = h.finish();
+  assert.equal(unknown.checks.verification, undefined);
+  assert.deepEqual(unknown.metrics.verificationInvalidation, { operation: 7, cause: "unknown-bash" });
+  assert.match(formatReport([unknown]), /第 7 次实际操作后被清除：未识别的 Bash 操作/);
+  assert.match(formatReport([unknown]), /最终验证按无有效证据处理/);
+  assert.match(formatFeedback([unknown])!, /已识别验证证据在第 7 次实际操作后因未识别的 Bash 操作.*被清除/);
+
+  const mutation = harness();
+  mutation.assistant("goal");
+  mutation.tool("bash", { command: "npm test" });
+  mutation.tool("edit", { path: "src/a.ts" });
+  assert.deepEqual(mutation.finish().metrics.verificationInvalidation, { operation: 2, cause: "mutation" });
 });
 
 test("last verification per command wins, stale validation is cleared by observed mutation", () => {

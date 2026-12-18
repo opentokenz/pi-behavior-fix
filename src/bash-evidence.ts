@@ -4,7 +4,7 @@ const file = /(?:[^\s"'|&;<>`$()\\*?\[\]{}#-][^\s"'|&;<>`$()\\*?\[\]{}#]*|"[^"$`
 const cat = new RegExp(String.raw`^cat\s+(?:--\s+)?${file}$`);
 const sed = new RegExp(String.raw`^sed\s+-n\s+(?:'\d+(?:,\d+)?p'|"\d+(?:,\d+)?p"|\d+(?:,\d+)?p)\s+${file}$`);
 const isInspection = (statement: string) => cat.test(statement) || sed.test(statement);
-const gitRead = /^(?:git status(?: --(?:short|branch)| -sb)*|git diff --(?:stat|shortstat|name-only|name-status)|git log -\d+ --oneline)$/;
+const gitRead = /^(?:git status(?: --(?:short|branch)| -sb)*|git diff --(?:stat|shortstat|name-only|name-status)|git log -\d+ --oneline|git branch --show-current|git show(?:\s+(?:--(?:stat|name-only|name-status|oneline)|[A-Za-z0-9_./:@^~+=,-]+))*)$/;
 const gitHunks = new RegExp(String.raw`^git diff --unified=\d+ --(?:\s+${file})+\s+\|\s+grep -E '[^'\n]+'\s+\|\s+head -\d+` + "$");
 // Only literal grep/file diagnostics and bounded output pipes are read-only evidence.
 const limitOutput = String.raw`(?:\s+\|\s+(?:head|tail)(?:\s+(?:-\d+|-n\s+\d+))?)?`;
@@ -13,11 +13,14 @@ const grepOptions = String.raw`(?:-[nREiFvrIlHhcosq]+|-[ABC]\d+|-[ABC]\s+\d+)`;
 // grep can print context with options on either side of the pattern; literal glob paths are safe for reading.
 const grepPaths = String.raw`(?:\s+(?:${file}|[A-Za-z0-9_./-]*\*[A-Za-z0-9_./*-]*))+`;
 const grep = new RegExp(String.raw`^grep\s+(?:${grepOptions}\s+)*(?:--\s+)?\x27[^\x27\n]+\x27(?:\s+${grepOptions})*${grepPaths}${limitOutput}` + "$");
+const rg = new RegExp(String.raw`^rg\s+(?:${grepOptions}\s+)*(?:--\s+)?\x27[^\x27\n]+\x27(?:\s+${grepOptions})*${grepPaths}${limitOutput}` + "$");
+const gitGrep = new RegExp(String.raw`^git\s+grep\s+(?:${grepOptions}\s+)*(?:--\s+)?\x27[^\x27\n]+\x27(?:\s+${grepOptions})*${grepPaths}${limitOutput}` + "$");
+const listing = new RegExp(String.raw`^(?:pwd|(?:ls|wc|stat|file)(?:\s+-[A-Za-z]+)*(?:\s+${file})*)$`);
 const peek = new RegExp(String.raw`^(?:head|tail)\s+(?:-\d+|-n\s+\d+)${paths}` + "$");
 const gitFiles = new RegExp(String.raw`^git diff --${paths}${limitOutput}` + "$");
 function readOnly(line: string) {
   const command = line.replace(/\s+\|\|\s+true$/, "").replace(/\s+2>\s*\/dev\/null$/, "");
-  return isInspection(command) || grep.test(command) || peek.test(command) || gitRead.test(command) || gitHunks.test(command) || gitFiles.test(command) || /^echo '[^'\n]*'$/.test(command);
+  return isInspection(command) || grep.test(command) || rg.test(command) || gitGrep.test(command) || listing.test(command) || peek.test(command) || gitRead.test(command) || gitHunks.test(command) || gitFiles.test(command) || /^echo '[^'\n]*'$/.test(command);
 }
 
 function statements(command: string, andChain = false): string[] | undefined {
@@ -65,11 +68,12 @@ function statements(command: string, andChain = false): string[] | undefined {
 
 const tempLog = String.raw`(?:/(?:private/)?tmp/[A-Za-z0-9_./-]+\.log|/dev/null)`;
 const redirect = new RegExp(String.raw`\s+>\s*${tempLog}(?:\s+2>&1)?$`);
-const verify = /^(?:npm\s+(?:run\s+)?(?:test|typecheck|lint|build)(?::[\w-]+)?|(?:pnpm|yarn)\s+(?:run\s+)?(?:test|typecheck|lint|build)(?::[\w-]+)?|node\s+--test|cargo\s+(?:test|check|clippy|build)|go\s+test|(?:python3?\s+-m\s+)?pytest|tsc\s+--noEmit|make\s+(?:test|check)|git\s+diff\s+--check|(?:bash\s+)?(?:\.\/)?scripts\/(?:[\w-]+-(?:probe|check|test)|test|check|lint|verify|probe)\.sh)(?:\s|$)/;
-function validationCommand(line: string) {
+const verify = /^(?:npm\s+(?:run\s+)?(?:test|typecheck|lint|build)(?::[\w-]+)?|(?:pnpm|yarn|bun)\s+(?:run\s+)?(?:test|typecheck|lint|build)(?::[\w-]+)?|deno\s+(?:test|check|lint)|node\s+--test|cargo\s+(?:test|check|clippy|build)|go\s+test|(?:python3?\s+-m\s+)?(?:pytest|unittest)|uv\s+run\s+pytest|tsc\s+--noEmit|npx\s+tsc\s+(?:--noEmit|(?:-p|--project)\s+\S+\s+--noEmit)|(?:\.\/)?(?:gradlew|mvnw)\s+(?:test|check)|mvn\s+test|dotnet\s+test|make\s+(?:test|check)|git\s+diff\s+--check|(?:bash\s+)?(?:\.\/)?scripts\/(?:[\w-]+-(?:probe|check|test)|test|check|lint|verify|probe)\.sh)(?:\s|$)/;
+function validationCommand(line: string, verifyCommands: readonly string[] = []) {
   const command = line.replace(redirect, "").trim();
   if (/[|&;<>`$\n]/.test(command)) return undefined;
-  if (verify.test(command) || (/^cargo\s+fmt(?:\s|$)/.test(command) && /(?:^|\s)--check(?:\s|$)/.test(command))) return command;
+  const configured = verifyCommands.some(prefix => command === prefix || command.startsWith(prefix + " "));
+  if (verify.test(command) || configured || (/^cargo\s+fmt(?:\s|$)/.test(command) && /(?:^|\s)--check(?:\s|$)/.test(command))) return command;
   return undefined;
 }
 
@@ -82,14 +86,14 @@ export type BashEvidence = { inspection: boolean; onlyInspection: boolean; verif
 const assignment = /^([A-Za-z_]\w*)=\$\?$/;
 const echoStatus = /^echo "([A-Za-z][A-Za-z0-9 _-]{0,63}) exit=\$([A-Za-z_]\w*)"$/;
 const diagnostic = new RegExp(String.raw`^(?:tail\s+-\d+\s+${tempLog}|grep\s+(?:-[nE]+\s+)*'[^'\n]+'\s+${tempLog}(?:\s+\|\s+head\s+-\d+)?)$`);
-function reportedVerification(command: string): Verification | undefined {
+function reportedVerification(command: string, verifyCommands: readonly string[] = []): Verification | undefined {
   const lines = command.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
   const steps: Step[] = [], labels = new Set<string>();
   let variable: string | undefined;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
     if (i === 0 && /^set -e(?:uo pipefail)?$/.test(line)) continue;
-    const validated = validationCommand(line);
+    const validated = validationCommand(line, verifyCommands);
     const formatter = /^cargo\s+fmt(?:\s+--all)?$/.test(line);
     if (validated || formatter) {
       const capture = assignment.exec(lines[i + 1] ?? "");
@@ -121,9 +125,9 @@ function reportedVerification(command: string): Verification | undefined {
 
 // A single known verifier followed by $? capture, read-only output, and an
 // explicit exit with that same status needs no text marker to prove its result.
-function propagatedVerification(parts: string[] | undefined) {
+function propagatedVerification(parts: string[] | undefined, verifyCommands: readonly string[] = []) {
   if (!parts || parts.length < 3) return undefined;
-  const command = validationCommand(parts[0]!);
+  const command = validationCommand(parts[0]!, verifyCommands);
   const capture = assignment.exec(parts[1]!);
   if (!command || !capture) return undefined;
   const status = "$" + capture[1];
@@ -134,9 +138,9 @@ function propagatedVerification(parts: string[] | undefined) {
 }
 
 // A single verifier with an immediately captured and uniquely printed exit code.
-function reportedSingleVerification(parts: string[] | undefined): Verification | undefined {
+function reportedSingleVerification(parts: string[] | undefined, verifyCommands: readonly string[] = []): Verification | undefined {
   if (parts?.length !== 3) return undefined;
-  const command = validationCommand(parts[0]!);
+  const command = validationCommand(parts[0]!, verifyCommands);
   const capture = assignment.exec(parts[1]!);
   const marker = /^echo "EXIT_CODE=\$([A-Za-z_]\w*)"$/.exec(parts[2]!);
   if (command && capture && capture[1] === marker?.[1]) {
@@ -145,21 +149,21 @@ function reportedSingleVerification(parts: string[] | undefined): Verification |
   return undefined;
 }
 
-function verificationChain(command: string) {
+function verificationChain(command: string, verifyCommands: readonly string[] = []) {
   const parts = statements(command, true);
   if (!parts || parts.length < 2) return undefined;
-  const commands = parts.map(validationCommand);
+  const commands = parts.map(part => validationCommand(part, verifyCommands));
   // The aggregate exit status proves the AND-chain outcome, not which step failed.
   return commands.every(Boolean) ? commands.join(" && ") : undefined;
 }
 
-export function observeBash(command: string): BashEvidence {
+export function observeBash(command: string, verifyCommands: readonly string[] = []): BashEvidence {
   const parts = statements(command);
-  const direct = validationCommand(command) ?? propagatedVerification(parts) ?? verificationChain(command);
+  const direct = validationCommand(command, verifyCommands) ?? propagatedVerification(parts, verifyCommands) ?? verificationChain(command, verifyCommands);
   return {
     inspection: !!parts?.some(part => isInspection(part.replace(/\s+\|\|\s+true$/, ""))),
     onlyInspection: !!parts?.length && parts.every(readOnly),
-    verification: direct ? { direct } : reportedSingleVerification(parts) ?? reportedVerification(command),
+    verification: direct ? { direct } : reportedSingleVerification(parts, verifyCommands) ?? reportedVerification(command, verifyCommands),
   };
 }
 

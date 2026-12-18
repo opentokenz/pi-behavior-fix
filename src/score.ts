@@ -35,6 +35,8 @@ export type Counts = { passed: number; total: number };
 export type Checks = Partial<Record<CheckKey, Counts>>;
 export type Identity = { provider: string; model: string; thinking: string };
 type Timing = { count: number; totalMs: number; maxMs: number };
+export type VerificationInvalidation = { operation: number; cause: "mutation" | "unknown-bash" | "formatter" };
+export type JudgeGuard = { maxReviews: number; tokenBudget: number; skippedBusy: number; skippedBudget: number };
 export type Report = {
   version: 1;
   identity: Identity;
@@ -45,9 +47,9 @@ export type Report = {
   judgeRunId?: string;
   judgeRulesRevision?: string;
   judgePending?: number;
-  metrics: { attempted: number; executed: number; notExecuted: number; errors: number; maxGap: number; visibleUpdates: number; durationMs: number; tokens: number; outputTokens: number; knownMutations: number; progressAfter?: number; textChecks?: 1; modelReplyTime?: Timing; toolTime?: Timing; nested?: { attempted: number; executed: number; notExecuted: number; errors: number }; effectiveExecuted?: number; verificationEvidence?: { passed: number; failed: number; unknown: number }; firstMutation?: { elapsedMs: number; topToolsBefore: number; nestedToolsBefore: number; assistantResponses: number; outputTokens: number }; inputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number };
+  metrics: { attempted: number; executed: number; notExecuted: number; errors: number; maxGap: number; visibleUpdates: number; durationMs: number; tokens: number; outputTokens: number; knownMutations: number; progressAfter?: number; textChecks?: 1; modelReplyTime?: Timing; toolTime?: Timing; nested?: { attempted: number; executed: number; notExecuted: number; errors: number }; effectiveExecuted?: number; verificationEvidence?: { passed: number; failed: number; unknown: number }; firstMutation?: { elapsedMs: number; topToolsBefore: number; nestedToolsBefore: number; assistantResponses: number; outputTokens: number }; inputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number; judgeGuard?: JudgeGuard; verificationInvalidation?: VerificationInvalidation };
 };
-export const SECTION = "behavior_score";
+export const SECTION = "behavior_fix";
 export const REPORT_ENTRY = "pi-behavior-fix/report-v1";
 export const JUDGE_ENTRY = "pi-behavior-fix/late-judgment-v1";
 export const JUDGE_DELIVERY_ENTRY = "pi-behavior-fix/judgment-delivery-v1";
@@ -96,6 +98,10 @@ function number(score: number | null) {
   return score === null ? "N/A" : score.toFixed(1);
 }
 
+function invalidationLabel(cause: VerificationInvalidation["cause"]) {
+  return cause === "unknown-bash" ? "未识别的 Bash 操作（可能修改文件）" : cause === "formatter" ? "已知格式化命令" : "成功的 edit/write 修改";
+}
+
 function formatTiming(metrics: Report["metrics"]) {
   const summary = (timing: Timing) => `${timing.count} 次，累计 ${(timing.totalMs / 1000).toFixed(1)}s，最长 ${(timing.maxMs / 1000).toFixed(1)}s`;
   const values = [metrics.modelReplyTime?.count ? `模型回复 ${summary(metrics.modelReplyTime)}` : undefined, metrics.toolTime?.count ? `顶层工具 ${summary(metrics.toolTime)}` : undefined].filter(Boolean);
@@ -134,6 +140,10 @@ export function formatReport(reports: readonly Report[]) {
   const evidence = last.metrics.verificationEvidence;
   if (evidence && evidence.passed + evidence.failed + evidence.unknown) lines.push(`最近一轮已识别验证项退出证据：成功 ${evidence.passed}、失败 ${evidence.failed}、未知 ${evidence.unknown}（含重复检查；仅观察，不代表最终有效验证分）。`);
   if (last.metrics.knownMutations && !last.checks.verification?.total) lines.push("最近一轮没有保留最终有效验证证据：可能未验证、证据不足或后续操作使证据失效；不证明一定需要测试。");
+  if (last.metrics.verificationInvalidation && !last.checks.verification?.total) {
+    const { operation, cause } = last.metrics.verificationInvalidation;
+    lines.push(`最近一次已识别验证证据在第 ${operation} 次实际操作后被清除：${invalidationLabel(cause)}；最终验证按无有效证据处理。`);
+  }
   if (last.metrics.nested) lines.push(`顶层实际调用 ${last.metrics.executed}/${last.metrics.attempted}；内层实际调用 ${last.metrics.nested.executed}/${last.metrics.nested.attempted}（错误 ${last.metrics.nested.errors}）；去重后的实际操作 ${last.metrics.effectiveExecuted}。`);
   const first = last.metrics.firstMutation;
   if (first) lines.push(`首个观测到的成功修改前：${Math.round(first.elapsedMs / 1000)}s，顶层已执行 ${first.topToolsBefore} 次、内层已执行 ${first.nestedToolsBefore} 次，输出 Token ${first.outputTokens}，模型回复 ${first.assistantResponses} 次（含发起修改的回复）。`);
@@ -145,7 +155,15 @@ export function formatReport(reports: readonly Report[]) {
     const reviews = reviewed.judgments ?? [];
     const pending = reviewed.judgePending ?? 0;
     const source = reviewed === last ? "本轮" : `最近有评审的任务（距本轮 ${reports.length - 1 - reports.indexOf(reviewed)} 轮）`;
-    lines.push(`外部语义评审（独立于综合分）：${source} ${reviews.length + pending} 次，成功 ${reviews.filter(r => r.status === "ok").length} 次，尚无返回记录 ${pending} 次。`);
+    const failed = reviews.filter(r => r.status !== "ok").length;
+    const judgeTokens = reviews.reduce((sum, r) => sum + (r.usage?.totalTokens ?? 0), 0);
+    lines.push(`外部语义评审（独立于综合分）：${source} ${reviews.length + pending} 次，成功 ${reviews.filter(r => r.status === "ok").length} 次，尚无返回记录 ${pending} 次，失败/无效 ${failed} 次；已报告评审 Token ${judgeTokens}。`);
+    const guard = reviewed.metrics.judgeGuard;
+    if (guard) {
+      const limits = [guard.maxReviews ? `每轮最多 ${guard.maxReviews} 次` : undefined, guard.tokenBudget ? `每轮 Token 上限 ${guard.tokenBudget}` : undefined].filter(Boolean).join("，");
+      const skipped = guard.skippedBusy + guard.skippedBudget;
+      if (limits || skipped) lines.push(`外部评审护栏：${limits || "未设次数/Token 上限"}${skipped ? `；跳过 ${skipped} 个待评审窗口（在途忙碌 ${guard.skippedBusy}，预算用尽 ${guard.skippedBudget}）` : ""}。`);
+    }
     for (const review of reviews.slice(-MAX_FEEDBACK_ITEMS)) {
       lines.push(`- 第 ${review.operations} 次实际操作后 · ${review.identity.provider}/${review.identity.model} · thinking=${review.identity.thinking} · ${(review.durationMs / 1000).toFixed(1)}s：${review.status === "ok" ? `${review.score ?? "N/A"}/${SCORE_MAX}，${review.reason}` : review.status}`);
       if (review.usage) lines.push(`  评审 Token：输入 ${review.usage.input}，缓存读取 ${review.usage.cacheRead}，缓存写入 ${review.usage.cacheWrite}，输出 ${review.usage.output}。`);
@@ -208,6 +226,8 @@ export function formatFeedback(reports: readonly Report[]) {
       lines.push(`- ${CHECKS[key].positive}：${count.passed}/${count.total}。`);
     }
   }
+  const invalidated = last.outcome === "completed" && !last.checks.verification?.total ? last.metrics.verificationInvalidation : undefined;
+  if (invalidated) lines.push(`上一轮已识别验证证据在第 ${invalidated.operation} 次实际操作后因${invalidationLabel(invalidated.cause)}被清除；最终验证证据不足，不作为整改项。`);
   const evidence = last.outcome === "completed" ? last.metrics.verificationEvidence : undefined;
   if (evidence && (evidence.passed || evidence.failed) && !last.checks.verification?.total) lines.push(`上一轮曾观测到验证项成功 ${evidence.passed}、失败 ${evidence.failed}，但最终验证证据不足，未计分；仅在当前任务需要时验证，不为评分重复运行。`);
   const first = last.outcome === "completed" ? last.metrics.firstMutation : undefined;

@@ -3,6 +3,8 @@ import { MAX_FEEDBACK_ITEMS, SCORE_MAX, type Checks, type Identity } from "./sco
 import type { SessionRule } from "./session-rules.ts";
 
 export const JUDGE_AFTER = 20;
+export const JUDGE_MAX_REVIEWS = 10;
+export const JUDGE_TOKEN_BUDGET = 100_000;
 const JUDGE_TIMEOUT = 30_000;
 const LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 const EVIDENCE_LIMITS = { events: 60, replyChars: 1600 } as const;

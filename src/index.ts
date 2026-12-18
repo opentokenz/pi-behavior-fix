@@ -2,14 +2,15 @@ import { randomUUID } from "node:crypto";
 import { basename, dirname, resolve } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { confirmationsInPayload, formatCorrectionNotice, type LiveCorrection } from "./correction-notice.ts";
-import { evaluate, formatJudgment, JudgeWindow, JUDGE_AFTER, type Judgment } from "./judge.ts";
+import { evaluate, formatJudgment, JudgeWindow, JUDGE_AFTER, JUDGE_MAX_REVIEWS, JUDGE_TOKEN_BUDGET, type JudgeInput, type Judgment } from "./judge.ts";
 import { DIRECTORY_RULE_FILE, DirectoryRuleStore, type DirectoryRuleSnapshot } from "./directory-rules.ts";
 import { Observer } from "./observer.ts";
 import { ProgressGate } from "./progress-gate.ts";
-import { formatSessionRules, newSessionRuleId, readSessionRules, SESSION_RULE_ENTRY, SESSION_RULE_LIMIT, SESSION_RULE_SECTION, SESSION_RULE_TEXT_LIMIT, validRuleText, type SessionRuleChange } from "./session-rules.ts";
+import { formatSessionRules, readSessionRules, SESSION_RULE_ENTRY, SESSION_RULE_SECTION, SESSION_RULE_TEXT_LIMIT, validRuleText, type SessionRuleChange } from "./session-rules.ts";
 import { formatFeedback, formatReport, sameIdentity, REPORT_ENTRY, JUDGE_ENTRY, JUDGE_DELIVERY_ENTRY, SETTING_ENTRY, SECTION, WINDOW, type Identity, type Report } from "./score.ts";
 
-const REMINDER = "Behavior score progress reminder (extension-generated, not a new user request)";
+const REMINDER = "Behavior fix progress reminder (extension-generated, not a new user request)";
+const JUDGE_MAX_IN_FLIGHT = 1;
 const GLOBAL_CONTEXT_FILES = new Set(["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"]);
 
 type RunSession = {
@@ -21,6 +22,13 @@ type RunSession = {
   observer: Observer;
   judgeWindow?: JudgeWindow;
   judgeThreshold?: number;
+  judgeMaxReviews?: number;
+  judgeTokenBudget?: number;
+  judgeLaunched: number;
+  judgeTokens: number;
+  judgeSkippedBusy: number;
+  judgeSkippedBudget: number;
+  judgeQueued?: { ctx: ExtensionContext; input: JudgeInput };
   rulesRevision?: string;
   globalRules: string;
   judgments: Judgment[];
@@ -32,14 +40,18 @@ type RunSession = {
 };
 
 export default function (pi: ExtensionAPI) {
-  pi.registerFlag("behavior-score", { type: "string", default: "on", description: "Behavior score history and live progress feedback: on or off (observation stays enabled)" });
+  pi.registerFlag("behavior-fix", { type: "string", default: "on", description: "Behavior fix history and live progress feedback: on or off (observation stays enabled)" });
   pi.registerFlag("behavior-judge-model", { type: "string", default: "same", description: "External evaluator: same, off, or provider/model-id" });
   pi.registerFlag("behavior-judge-thinking", { type: "string", default: "same", description: "Evaluator thinking: same, off, minimal, low, medium, high, xhigh, max" });
   pi.registerFlag("behavior-judge-after", { type: "string", default: String(JUDGE_AFTER), description: "Actual operations per external evaluation (positive integer)" });
+  pi.registerFlag("behavior-judge-max-reviews", { type: "string", default: String(JUDGE_MAX_REVIEWS), description: "Maximum external evaluations per user run; 0 = unlimited" });
+  pi.registerFlag("behavior-judge-token-budget", { type: "string", default: String(JUDGE_TOKEN_BUDGET), description: "Cumulative external-evaluator Token budget per user run; 0 = unlimited" });
   pi.registerFlag("behavior-judge-session-rules", { type: "string", description: "Opt in to sharing legacy session rules with this exact evaluator provider/model-id (default: no sharing)" });
   pi.registerFlag("behavior-judge-directory-rules", { type: "string", description: "Opt in to sharing approved directory rules with this exact evaluator provider/model-id (default: no sharing)" });
+  pi.registerFlag("behavior-verify-commands", { type: "string", default: "", description: "Comma-separated literal command prefixes treated as project verification commands (optional)" });
   const directoryStore = new DirectoryRuleStore(getAgentDir());
   let directoryState: { cwd: string; snapshot: DirectoryRuleSnapshot; notice?: string } | undefined;
+  let listedRules: { cwd: string; revision?: string; ids: string[] } | undefined;
   let run: RunSession | undefined;
   let extensionInput = false;
   let ruleState: ReturnType<typeof readSessionRules> | undefined;
@@ -51,7 +63,7 @@ export default function (pi: ExtensionAPI) {
     return {
       directory: directory.rules,
       legacy: legacy.active,
-      known: legacy.known,
+      directoryRevision: directory.revision,
       revision: directory.revision ? `directory:${directory.revision};legacy:${legacy.revision ?? ""}` : legacy.revision,
     };
   }
@@ -88,10 +100,62 @@ export default function (pi: ExtensionAPI) {
     invalidateRuleReviews(sessionRules(ctx).revision);
   }
 
+  function judgeBudgetAvailable(current: RunSession) {
+    const maxReviews = current.judgeMaxReviews ?? JUDGE_MAX_REVIEWS;
+    const tokenBudget = current.judgeTokenBudget ?? JUDGE_TOKEN_BUDGET;
+    return (maxReviews === 0 || current.judgeLaunched < maxReviews) &&
+      (tokenBudget === 0 || current.judgeTokens < tokenBudget);
+  }
+
+  function drainJudgeQueue(current: RunSession) {
+    if (run !== current || current.abandoned || current.pending >= JUDGE_MAX_IN_FLIGHT) return;
+    const queued = current.judgeQueued;
+    if (!queued) return;
+    current.judgeQueued = undefined;
+    if (!judgeBudgetAvailable(current)) { current.judgeSkippedBudget++; return; }
+    launchJudge(current, queued.ctx, queued.input);
+  }
+
+  function launchJudge(current: RunSession, ctx: ExtensionContext, input: JudgeInput) {
+    const rules = sessionRules(ctx);
+    const sessionTarget = pi.getFlag("behavior-judge-session-rules");
+    const directoryTarget = pi.getFlag("behavior-judge-directory-rules");
+    const manualRules = rules.revision === undefined ? undefined : {
+      session: { target: typeof sessionTarget === "string" ? sessionTarget : undefined, active: rules.legacy },
+      directory: { target: typeof directoryTarget === "string" ? directoryTarget : undefined, active: rules.directory },
+    };
+    current.pending++;
+    current.judgeLaunched++;
+    backgroundRuns.add(current);
+    void evaluate(ctx, pi.getThinkingLevel(), String(pi.getFlag("behavior-judge-model") ?? "same"), String(pi.getFlag("behavior-judge-thinking") ?? "same"), current.globalRules, input, current.controller.signal, manualRules).then(result => {
+      current.pending--;
+      current.judgeTokens += result.usage?.totalTokens ?? 0;
+      if (!current.pending) backgroundRuns.delete(current);
+      if (current.abandoned) return;
+      const review: Judgment = rules.revision === sessionRules(ctx).revision
+        ? { ...result, rulesRevision: rules.revision, delivered: false }
+        : { operations: result.operations, identity: result.identity, durationMs: result.durationMs, usage: result.usage, rulesRevision: rules.revision, status: "superseded" };
+      if (run === current) {
+        current.judgments.push(review);
+      } else if (ctx.sessionManager.getBranch().some(entry => entry.type === "custom" && entry.customType === REPORT_ENTRY && (entry.data as Report | undefined)?.judgeRunId === current.id)) {
+        // The original report is immutable. Late reviews are associated with it
+        // only while its branch is still active.
+        pi.appendEntry(JUDGE_ENTRY, { runId: current.id, judgment: review });
+      }
+      if (review.status !== "ok" && review.status !== "superseded" && current.feedbackEnabled) {
+        try { ctx.ui.notify(`外部评审未返回有效结果（${review.status}）；主任务不受影响，可用 /score 查看。`, "warning"); } catch { /* failure notice is best-effort */ }
+      }
+      if (run === current) drainJudgeQueue(current);
+    }).catch(() => {
+      try { ctx.ui.notify("外部评审记录保存失败；主任务不受影响。", "warning"); } catch { /* failure notice is best-effort */ }
+    });
+  }
+
   function invalidateRuleReviews(revision?: string) {
     // Old jobs can still resolve (or already be ready), but none can steer the new revision.
     for (const pending of backgroundRuns) pending.controller.abort();
     if (run) {
+      if (run.judgeQueued) { run.judgeQueued = undefined; run.judgeSkippedBusy++; }
       run.controller.abort();
       run.controller = new AbortController();
       run.rulesRevision = revision;
@@ -144,7 +208,7 @@ export default function (pi: ExtensionAPI) {
   function feedbackEnabled(ctx: ExtensionContext) {
     const setting = ctx.sessionManager.getBranch().filter(e => e.type === "custom" && e.customType === SETTING_ENTRY).at(-1);
     if (setting?.type === "custom" && typeof setting.data === "boolean") return setting.data;
-    return pi.getFlag("behavior-score") !== "off";
+    return pi.getFlag("behavior-fix") !== "off";
   }
 
   pi.on("input", event => {
@@ -159,7 +223,8 @@ export default function (pi: ExtensionAPI) {
     }
     // Queued follow-ups can be part of the same unsettled user-initiated run.
     if (run) return;
-    const observer = new Observer(identity(ctx), ctx.cwd, new Set(pi.getAllTools().filter(t => t.sourceInfo.source === "builtin" && t.sourceInfo.path === `builtin:${t.name}`).map(t => t.name)));
+    const verifyCommands = String(pi.getFlag("behavior-verify-commands") ?? "").split(",").map(command => command.trim()).filter(command => command && !/[\u0000-\u001f\u007f]/.test(command));
+    const observer = new Observer(identity(ctx), ctx.cwd, new Set(pi.getAllTools().filter(t => t.sourceInfo.source === "builtin" && t.sourceInfo.path === `builtin:${t.name}`).map(t => t.name)), verifyCommands);
     const progress = new ProgressGate();
     run = {
       id: randomUUID(),
@@ -167,6 +232,10 @@ export default function (pi: ExtensionAPI) {
       pending: 0,
       abandoned: false,
       observer,
+      judgeLaunched: 0,
+      judgeTokens: 0,
+      judgeSkippedBusy: 0,
+      judgeSkippedBudget: 0,
       rulesRevision: refreshDirectory(ctx).revision,
       globalRules: "",
       judgments: [],
@@ -177,9 +246,15 @@ export default function (pi: ExtensionAPI) {
     const current = run;
     if (current.feedbackEnabled && pi.getFlag("behavior-judge-model") !== "off") {
       const threshold = Number(pi.getFlag("behavior-judge-after") ?? JUDGE_AFTER);
+      const maxReviews = Number(pi.getFlag("behavior-judge-max-reviews") ?? JUDGE_MAX_REVIEWS);
+      const tokenBudget = Number(pi.getFlag("behavior-judge-token-budget") ?? JUDGE_TOKEN_BUDGET);
       if (Number.isSafeInteger(threshold) && threshold > 0) {
-        current.judgeThreshold = threshold;
-        openJudgeWindow(current);
+        if (Number.isSafeInteger(maxReviews) && maxReviews >= 0 && Number.isSafeInteger(tokenBudget) && tokenBudget >= 0) {
+          current.judgeThreshold = threshold;
+          current.judgeMaxReviews = maxReviews;
+          current.judgeTokenBudget = tokenBudget;
+          openJudgeWindow(current);
+        } else ctx.ui.notify("外部评审次数/Token 预算须为非负整数；本轮外部评审已关闭。", "warning");
       } else ctx.ui.notify("外部评审阈值须为正整数；本轮外部评审已关闭。", "warning");
       const agentDir = resolve(getAgentDir());
       // Use the actual loaded global context, not the full system prompt or project AGENTS.
@@ -280,7 +355,7 @@ export default function (pi: ExtensionAPI) {
       // Keep Pi's original system head and tool declarations intact.
       const message = messages[0];
       if (message?.role !== "system") return;
-      messages[0] = { ...message, sections: { ...message.sections, behavior_score_live: feedback.join("\n\n") } };
+      messages[0] = { ...message, sections: { ...message.sections, behavior_fix_live: feedback.join("\n\n") } };
     }
     if (liveCorrections.length) current.noticeCandidates = liveCorrections;
     return { messages };
@@ -323,38 +398,27 @@ export default function (pi: ExtensionAPI) {
     current.judgeWindow.tool(event.toolName, event.isError, current.observer.judgeChecks(), signature);
     // Launch at the threshold, without making the tool or main agent wait.
     if (!current.judgeWindow.ready()) return;
-    const rules = sessionRules(ctx);
-    const sessionTarget = pi.getFlag("behavior-judge-session-rules");
-    const directoryTarget = pi.getFlag("behavior-judge-directory-rules");
-    const manualRules = rules.revision === undefined ? undefined : {
-      session: { target: typeof sessionTarget === "string" ? sessionTarget : undefined, active: rules.legacy },
-      directory: { target: typeof directoryTarget === "string" ? directoryTarget : undefined, active: rules.directory },
-    };
-    for (const input of current.judgeWindow.take()) {
-      current.pending++;
-      backgroundRuns.add(current);
-      void evaluate(ctx, pi.getThinkingLevel(), String(pi.getFlag("behavior-judge-model") ?? "same"), String(pi.getFlag("behavior-judge-thinking") ?? "same"), current.globalRules, input, current.controller.signal, manualRules).then(result => {
-        current.pending--;
-        if (!current.pending) backgroundRuns.delete(current);
-        if (current.abandoned) return;
-        const review: Judgment = rules.revision === sessionRules(ctx).revision
-          ? { ...result, rulesRevision: rules.revision, delivered: false }
-          : { operations: result.operations, identity: result.identity, durationMs: result.durationMs, usage: result.usage, rulesRevision: rules.revision, status: "superseded" };
-        if (run === current) {
-          current.judgments.push(review);
-        } else if (ctx.sessionManager.getBranch().some(entry => entry.type === "custom" && entry.customType === REPORT_ENTRY && (entry.data as Report | undefined)?.judgeRunId === current.id)) {
-          // The original report is immutable. Late reviews are associated with it
-          // only while its branch is still active.
-          pi.appendEntry(JUDGE_ENTRY, { runId: current.id, judgment: review });
-        }
-      }).catch(() => ctx.ui.notify("外部评审记录保存失败；主任务不受影响。", "warning"));
+    const inputs = current.judgeWindow.take();
+    const input = inputs.at(-1);
+    if (!input) return;
+    if (inputs.length > 1) current.judgeSkippedBusy += inputs.length - 1;
+    if (!judgeBudgetAvailable(current)) {
+      current.judgeSkippedBudget++;
+      return;
     }
+    if (current.pending >= JUDGE_MAX_IN_FLIGHT) {
+      if (current.judgeQueued) current.judgeSkippedBusy++;
+      current.judgeQueued = { ctx, input };
+      return;
+    }
+    launchJudge(current, ctx, input);
   });
 
   pi.on("agent_before_settle", event => { if (run) run.errored = event.outcome === "error"; });
   pi.on("agent_settled", (event) => {
     const current = run;
     if (!current) return;
+    if (current.judgeQueued) { current.judgeQueued = undefined; current.judgeSkippedBusy++; }
     const report = current.observer.finish(event.aborted, current.errored);
     if (event.aborted) current.controller.abort();
     if (current.judgments.length || current.pending) {
@@ -362,6 +426,14 @@ export default function (pi: ExtensionAPI) {
       report.judgeRulesRevision = current.rulesRevision;
       report.judgments = [...current.judgments].sort((a, b) => a.operations - b.operations);
       report.judgePending = current.pending;
+    }
+    if (current.judgeThreshold !== undefined) {
+      report.metrics.judgeGuard = {
+        maxReviews: current.judgeMaxReviews ?? JUDGE_MAX_REVIEWS,
+        tokenBudget: current.judgeTokenBudget ?? JUDGE_TOKEN_BUDGET,
+        skippedBusy: current.judgeSkippedBusy,
+        skippedBudget: current.judgeSkippedBudget,
+      };
     }
     pi.appendEntry(REPORT_ENTRY, report);
     run = undefined;
@@ -376,12 +448,13 @@ export default function (pi: ExtensionAPI) {
     run = undefined;
     extensionInput = false;
     ruleState = undefined;
+    listedRules = undefined;
   }
   pi.on("session_start", resetObservation);
   pi.on("session_tree", resetObservation);
 
   pi.registerCommand("score", {
-    description: "Show behavior scores, toggle feedback, or manage /score rules",
+    description: "Show behavior-fix feedback, toggle feedback, or manage /score rules",
     handler: async (args, ctx) => {
       const input = args.trim();
       const rulesCommand = /^rules(?:\s+(\S+)(?:\s+([\s\S]*))?)?$/i.exec(input);
@@ -389,9 +462,10 @@ export default function (pi: ExtensionAPI) {
         const rules = refreshDirectory(ctx);
         const action = rulesCommand[1]?.toLowerCase();
         const value = rulesCommand[2]?.trim() ?? "";
-        const usage = "用法：/score rules | /score rules add <规则> | /score rules drop <ID> | /score rules reload";
+        const usage = "用法：/score rules | /score rules add <规则> | /score rules drop <序号或 ID> | /score rules reload";
         if ((!action || action === "help") && !value) {
-          const list = rules.directory.map(rule => `- ${rule.id}：${rule.text}`).join("\n");
+          listedRules = { cwd: ctx.cwd, revision: rules.directoryRevision, ids: rules.directory.map(rule => rule.id) };
+          const list = rules.directory.map((rule, index) => `${index + 1}. ${rule.text}`).join("\n");
           const legacy = rules.legacy.map(rule => `- ${rule.id}：${rule.text}`).join("\n");
           ctx.ui.notify([
             `目录规则：${resolve(ctx.cwd, DIRECTORY_RULE_FILE)}`,
@@ -409,36 +483,34 @@ export default function (pi: ExtensionAPI) {
             ctx.ui.notify(`已载入 ${snapshot.rules.length} 条目录规则；同目录会话从下一次正常模型请求采用。`, "info");
           } else if (action === "add") {
             if (!validRuleText(value)) throw new Error(`规则须为不含控制字符的单行文本（1–${SESSION_RULE_TEXT_LIMIT} 字符）。`);
-            let id = "";
-            let duplicate = false;
-            const snapshot = directoryStore.update(ctx.cwd, active => {
-              const existing = active.find(rule => rule.text === value);
-              if (existing) {
-                id = existing.id;
-                duplicate = true;
-                return active;
-              }
-              if (active.length >= SESSION_RULE_LIMIT) throw new Error(`最多保留 ${SESSION_RULE_LIMIT} 条有效目录规则；请先撤销不需要的规则。`);
-              id = newSessionRuleId(new Set([...rules.known, ...active.map(rule => rule.id)]));
-              return [...active, { id, text: value }];
-            });
+            const snapshot = directoryStore.update(ctx.cwd, { operation: "add", text: value });
             setDirectory(ctx, snapshot);
-            ctx.ui.notify(duplicate ? `规则已存在：${id}。` :
-              `已添加 ${id}。${feedbackEnabled(ctx) ? "从下一次模型请求起适用，不中断正在执行的操作。" : "规则已保存；本会话反馈已关闭。"}`, "info");
+            const position = snapshot.rules.findIndex(rule => rule.text === value) + 1;
+            ctx.ui.notify(`目录规则已保存为第 ${position} 条。${feedbackEnabled(ctx) ? "从下一次模型请求起适用，不中断正在执行的操作。" : "本会话反馈已关闭。"}`, "info");
           } else if (action === "drop" || action === "revoke") {
-            const id = value.toLowerCase();
-            if (rules.directory.some(rule => rule.id === id)) {
-              const snapshot = directoryStore.update(ctx.cwd, active => {
-                if (!active.some(rule => rule.id === id)) throw new Error("目录规则已被其他会话撤销；用 /score rules 查看。");
-                return active.filter(rule => rule.id !== id);
-              });
-              setDirectory(ctx, snapshot);
-            } else if (rules.legacy.some(rule => rule.id === id)) {
-              changeSessionRule(ctx, { operation: "drop", revision: randomUUID(), id });
+            const after = "后续请求不再注入该规则，不会撤回已经发出的请求。";
+            if (/^\d+$/.test(value)) {
+              const view = listedRules;
+              if (!view?.revision || view.cwd !== ctx.cwd || view.revision !== rules.directoryRevision) {
+                throw new Error("目录规则列表尚未查看或已经变化；先运行 /score rules 再按显示的序号撤销。");
+              }
+              const position = Number(value);
+              const id = view.ids[position - 1];
+              if (!id) throw new Error("没有这个目录规则序号；用 /score rules 查看。");
+              setDirectory(ctx, directoryStore.update(ctx.cwd, { operation: "drop", id, expectedRevision: view.revision }));
+              ctx.ui.notify(`已撤销目录规则第 ${position} 条；${after}`, "info");
             } else {
-              throw new Error("没有找到此有效规则；用 /score rules 查看 ID。");
+              const id = value.toLowerCase();
+              if (rules.directory.some(rule => rule.id === id)) {
+                setDirectory(ctx, directoryStore.update(ctx.cwd, { operation: "drop", id }));
+                ctx.ui.notify(`已撤销目录规则；${after}`, "info");
+              } else if (rules.legacy.some(rule => rule.id === id)) {
+                changeSessionRule(ctx, { operation: "drop", revision: randomUUID(), id });
+                ctx.ui.notify(`已撤销旧会话规则 ${id}；${after}`, "info");
+              } else {
+                throw new Error("没有找到此有效规则；用 /score rules 查看。");
+              }
             }
-            ctx.ui.notify(`已撤销 ${id}；后续请求不再注入该规则，不会撤回已经发出的请求。`, "info");
           } else {
             ctx.ui.notify(usage, "warning");
           }

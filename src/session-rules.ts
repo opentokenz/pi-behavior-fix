@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 
 export const SESSION_RULE_ENTRY = "pi-behavior-fix/session-rule-v1";
-export const SESSION_RULE_SECTION = "behavior_score_session_rules";
+export const SESSION_RULE_SECTION = "behavior_fix_session_rules";
 export const SESSION_RULE_LIMIT = 16;
 export const SESSION_RULE_TEXT_LIMIT = 500;
 

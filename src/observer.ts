@@ -9,6 +9,7 @@ type ToolStart = { toolCallId: string; toolName: string; args: unknown; parentTo
 type ToolEnd = { toolCallId: string; toolName: string; isError: boolean; durationMs?: number; parentToolCallId?: string; result?: unknown };
 type FirstMutation = NonNullable<Report["metrics"]["firstMutation"]>;
 type Timing = NonNullable<Report["metrics"]["modelReplyTime"]>;
+type Invalidation = NonNullable<Report["metrics"]["verificationInvalidation"]>;
 type EditRetryState = "failed" | "reread";
 type ValidationState = "passed" | "failed";
 type Pending = { name: string; builtin: boolean; parent?: string; hasExecutedChild?: boolean; operationSignature: string; path?: string; signature?: string; seen?: boolean; retry?: EditRetryState; bash?: BashEvidence; batch: number; order: number; before: FirstMutation };
@@ -52,6 +53,7 @@ export class Observer {
   private cacheReadTokens = 0;
   private cacheWriteTokens = 0;
   private knownMutations = 0;
+  private verificationInvalidation?: Invalidation;
   private firstMutation?: FirstMutation;
   private lastStop?: string;
   private previousProgress?: { hash: string; errors: number };
@@ -60,11 +62,13 @@ export class Observer {
   readonly identity: Identity;
   private readonly cwd: string;
   private readonly builtins: ReadonlySet<string>;
+  private readonly verifyCommands: readonly string[];
 
-  constructor(identity: Identity, cwd: string, builtins: ReadonlySet<string>) {
+  constructor(identity: Identity, cwd: string, builtins: ReadonlySet<string>, verifyCommands: readonly string[] = []) {
     this.identity = identity;
     this.cwd = cwd;
     this.builtins = builtins;
+    this.verifyCommands = verifyCommands;
   }
 
   userMessage() {
@@ -128,7 +132,7 @@ export class Observer {
           info.retry = this.failedEdits.get(path);
         }
       }
-      if (info.name === "bash" && typeof args.command === "string") info.bash = observeBash(args.command);
+      if (info.name === "bash" && typeof args.command === "string") info.bash = observeBash(args.command, this.verifyCommands);
     }
     this.pending.set(event.toolCallId, info);
   }
@@ -182,14 +186,14 @@ export class Observer {
       this.known.add(info.path);
       this.knownMutations++;
       this.firstMutation ??= info.before;
-      this.validations.clear();
+      this.clearValidations("mutation");
       for (const [key, read] of this.batchReads) if (read.path === info.path) this.batchReads.delete(key);
     }
     if (info.bash?.inspection) addCheck(this.checks, "inspect", false);
     if (info.bash?.verification) {
       for (const { command, passed } of verificationResults(info.bash.verification, event.result, event.isError)) {
         if (!command) {
-          this.validations.clear();
+          this.clearValidations("formatter");
           this.batchReads.clear();
         } else {
           // Historical exits remain observable even when later actions invalidate final verification proof.
@@ -204,10 +208,15 @@ export class Observer {
       }
     } else if (info.name === "bash" && !info.bash?.onlyInspection && !event.isError) {
       // Arbitrary shell commands may mutate files; retain no proof of subsequent verification.
-      this.validations.clear();
+      this.clearValidations("unknown-bash");
       this.batchReads.clear();
     }
     return countedOperation ? info.operationSignature : undefined;
+  }
+
+  private clearValidations(cause: Invalidation["cause"]) {
+    if (this.validations.size) this.verificationInvalidation = { operation: this.effectiveExecuted, cause };
+    this.validations.clear();
   }
 
   get actualOperations() { return this.effectiveExecuted; }
@@ -243,6 +252,7 @@ export class Observer {
         modelReplyTime: { ...this.modelReplyTime }, toolTime: { ...this.toolTime }, progressAfter: PROGRESS_AFTER, textChecks: 1,
         outputTokens: this.outputTokens, inputTokens: this.inputTokens, cacheReadTokens: this.cacheReadTokens,
         cacheWriteTokens: this.cacheWriteTokens, knownMutations: this.knownMutations,
+        ...(this.verificationInvalidation ? { verificationInvalidation: this.verificationInvalidation } : {}),
       },
     };
   }
