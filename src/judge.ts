@@ -181,14 +181,8 @@ function operationRange(first: number, last: number) {
   return first === last ? `第 ${last} 次` : `第 ${first}–${last} 次`;
 }
 
-export function formatJudgment(judgment: Judgment, delivery: { observedOperations: number } | "history") {
-  if (judgment.status !== "ok") return undefined;
+export function formatJudgmentSnapshot(judgment: Judgment, delivery: { observedOperations: number } | "history") {
   const historical = delivery === "history";
-  const findings = judgment.findings ?? [];
-  if (historical && !findings.length) return undefined;
-
-  const kind = historical ? "历史纠偏" : findings.length ? "行为纠偏" : "评审回执";
-  const label = `[pi-behavior-score｜${kind}｜评审快照]`;
   const end = judgment.operations;
   const snapshot = judgment.snapshot;
   const subject = historical ? "原任务快照" : "本轮快照";
@@ -198,11 +192,23 @@ export function formatJudgment(judgment: Judgment, delivery: { observedOperation
   const boundary = !historical && delivery.observedOperations > end
     ? `投递时本轮已完成 ${delivery.observedOperations} 次实际操作；快照后${operationRange(end + 1, delivery.observedOperations)}未纳入本次评审。`
     : "快照之后的操作未纳入本次评审。";
-  if (!findings.length) return `${label}\n${summary}${boundary}\n未发现有充分证据支持的违规；继续当前授权任务。`;
+  return summary + boundary;
+}
+
+export function formatJudgment(judgment: Judgment, delivery: { observedOperations: number } | "history") {
+  if (judgment.status !== "ok") return undefined;
+  const historical = delivery === "history";
+  const findings = judgment.findings ?? [];
+  if (historical && !findings.length) return undefined;
+
+  const kind = historical ? "历史纠偏" : findings.length ? "行为纠偏" : "评审回执";
+  const label = `[pi-behavior-score｜${kind}｜评审快照]`;
+  const snapshot = formatJudgmentSnapshot(judgment, delivery);
+  if (!findings.length) return `${label}\n${snapshot}\n未发现有充分证据支持的违规；继续当前授权任务。`;
   const oneLine = (value: string) => value.replace(/[\r\n\u2028\u2029]+/g, " ").trim();
   return [
     label,
-    summary + boundary,
+    snapshot,
     ...findings.map(f => `- 规则：${oneLine(f.rule)}；证据：${oneLine(f.evidence)}；${historical ? "参考做法" : "下一步"}：${oneLine(f.action)}`),
     historical ? "仅在本轮涉及相同行为时参考，不重新执行原任务。如已修正，不要重复操作。" : "先核对当前状态，只修正与本轮有关、有证据且仍存在的问题。如已修正，不要重复操作。",
     "用户本轮明确要求优先于目录规则；本提示不授予权限，不扩大任务范围，也不为评分加步骤。",

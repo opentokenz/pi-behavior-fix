@@ -40,6 +40,7 @@ function harness(flag = "on", judgeModel = "off", judgeThinking = "same", judgeA
   let idle = true;
   const ctx = {
     cwd: workspace.cwd, model: { provider: "magpie", id: "flash" },
+    mode: "tui" as "tui" | "rpc", hasUI: true,
     modelRegistry: {
       find: (provider: string, id: string) => provider === "other" ? { provider, id } : undefined,
       streamSimple: (model: any, context: any, options: any) => {
@@ -371,6 +372,80 @@ test("delayed feedback keeps its snapshot and counts only operations complete at
   assert.match(h.notices.at(-1)!, /第 20 次实际操作后.*78\/100，仅报告中的评审理由/);
 });
 
+test("TUI shows a fresh correction only when present in the request and the main reply starts", async () => {
+  const h = harness("on", "same", "same", "2");
+  h.start();
+  for (let i = 0; i < 5; i++) h.call(true);
+  await h.flush();
+  const feedback = h.context().messages[1].content[1].text;
+  assert.doesNotMatch(feedback, /已提醒模型纠偏/);
+  assert.equal(h.notices.length, 0);
+  const beforeRequest = (text: string) => h.fire("before_provider_request", { payload: { messages: [{ role: "tool", content: text }] } });
+  const modelStarts = (stopReason = "stop") => h.fire("message_start", { message: { role: "assistant", stopReason } });
+  beforeRequest("the outgoing request lost the correction");
+  modelStarts();
+  assert.equal(h.notices.length, 0);
+  beforeRequest(feedback);
+  modelStarts("error");
+  assert.equal(h.notices.length, 0);
+  beforeRequest(feedback);
+  modelStarts();
+  assert.deepEqual(h.notices, [[
+    "[pi-behavior-score] 已提醒模型纠偏（尚未确认修正）",
+    "本轮快照的工具证据：第 1–2 次实际操作。投递时本轮已完成 5 次实际操作；快照后第 3–5 次未纳入本次评审。",
+    "- 规则：进度反馈；证据：明确缺少进度反馈；请模型：报告新发现并继续",
+  ].join("\n")]);
+  beforeRequest(feedback);
+  modelStarts();
+  assert.equal(h.notices.length, 1);
+  assert.equal(h.entries.length, 0); // The notice never becomes a session message or entry.
+});
+
+test("a TUI correction safely clips judge text and a display failure is neither propagated nor retried", async () => {
+  const h = harness("on", "same", "same", "1");
+  const terminalText = "\u001b]0;renamed\u0007\u001b[31m证据\u001b[0m\r\n\u202e" + "长".repeat(125);
+  h.response(JSON.stringify({ score: 78, reason: "仅报告理由", findings: [{ rule: "进度\n要求", evidence: terminalText, action: "核对\u0007并\u2028继续" }] }));
+  let attempted = 0;
+  h.ctx.ui.notify = (message: string) => {
+    attempted++; h.notices.push(message); throw Error("UI display failed");
+  };
+  h.start(); h.call(true);
+  await h.flush();
+  const outgoing = h.context().messages[1].content[1].text;
+  h.fire("before_provider_request", { payload: { system: [{ text: outgoing }] } });
+  const accepted = { message: { role: "assistant", stopReason: "stop" } };
+  assert.doesNotThrow(() => h.fire("message_start", accepted));
+  h.fire("message_start", accepted);
+  assert.equal(attempted, 1);
+  const visible = h.notices[0];
+  assert.match(visible, /规则：进度 要求；证据：证据 长+…；请模型：核对 并 继续/);
+  assert.doesNotMatch(visible, /renamed|\u001b|\u0007|\u202e|78\/100|仅报告理由/);
+  assert.match(outgoing, /\u001b/); // Nothing rewrote the model-facing request.
+});
+
+test("RPC receives the ordinary model nudge without a TUI notice", async () => {
+  const h = harness("on", "same", "same", "1");
+  h.ctx.mode = "rpc";
+  h.start(); h.call(true);
+  await h.flush();
+  const outgoing = h.context().messages[1].content[1].text;
+  assert.match(outgoing, /行为纠偏/);
+  h.fire("before_provider_request", { payload: { messages: [{ role: "tool", content: outgoing }] } });
+  h.fire("message_start", { message: { role: "assistant", stopReason: "stop" } });
+  assert.equal(h.notices.length, 0);
+});
+
+test("a switched branch cannot announce a correction awaiting the model stream", async () => {
+  const h = harness("on", "same", "same", "1");
+  h.start(); h.call(true);
+  await h.flush();
+  const outgoing = h.context().messages[1].content[1].text;
+  h.fire("before_provider_request", { payload: { messages: [{ role: "tool", content: outgoing }] } });
+  h.fire("session_tree");
+  h.fire("message_start", { message: { role: "assistant", stopReason: "stop" } });
+  assert.equal(h.notices.length, 0);
+});
+
 test("a clipped window labels only the retained tool evidence as a range", async () => {
   const h = harness("on", "same", "same", "6");
   h.start();
@@ -542,6 +617,9 @@ test("a review without findings does not ask the main model to check evidence or
   const result = h.context();
   const feedback = result.messages[1].content[1].text;
   assert.equal(feedback, "\n\n[pi-behavior-score｜评审回执｜评审快照]\n本轮快照的工具证据：第 1–20 次实际操作。快照之后的操作未纳入本次评审。\n未发现有充分证据支持的违规；继续当前授权任务。");
+  h.fire("before_provider_request", { payload: { messages: [{ role: "tool", content: feedback }] } });
+  h.fire("message_start", { message: { role: "assistant", stopReason: "stop" } });
+  assert.equal(h.notices.length, 0);
 });
 
 test("multiline findings stay within the attributed correction rows", async () => {
@@ -625,6 +703,10 @@ test("twentieth operation starts the evaluator even when a user steer is followe
   assert.match(historical, /证据：缺少反馈；参考做法：及时报告/);
   assert.match(historical, /仅在本轮涉及相同行为时参考，不重新执行原任务。如已修正，不要重复操作/);
   assert.doesNotMatch(historical, /投递时本轮|84\/100|已观察到违规/);
+  const beforeHistory = h.notices.length;
+  h.fire("before_provider_request", { payload: { messages: [{ role: "system", content: historical }] } });
+  h.fire("message_start", { message: { role: "assistant", stopReason: "stop" } });
+  assert.equal(h.notices.length, beforeHistory);
   assert.equal(h.context(), undefined);
 });
 

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { basename, dirname, resolve } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { confirmationsInPayload, formatCorrectionNotice, type LiveCorrection } from "./correction-notice.ts";
 import { evaluate, formatJudgment, JudgeWindow, JUDGE_AFTER, type Judgment } from "./judge.ts";
 import { DIRECTORY_RULE_FILE, DirectoryRuleStore, type DirectoryRuleSnapshot } from "./directory-rules.ts";
 import { Observer } from "./observer.ts";
@@ -23,6 +24,8 @@ type RunSession = {
   rulesRevision?: string;
   globalRules: string;
   judgments: Judgment[];
+  noticeCandidates?: LiveCorrection[];
+  noticeConfirmed?: LiveCorrection[];
   errored: boolean;
   feedbackEnabled: boolean;
   progress: ProgressGate;
@@ -94,6 +97,8 @@ export default function (pi: ExtensionAPI) {
       run.rulesRevision = revision;
       run.judgeWindow = undefined;
       run.previousRunId = undefined;
+      run.noticeCandidates = undefined;
+      run.noticeConfirmed = undefined;
     }
   }
 
@@ -219,6 +224,8 @@ export default function (pi: ExtensionAPI) {
   pi.on("context_with_system", (event, ctx) => {
     const current = run;
     if (!current?.feedbackEnabled) return;
+    current.noticeCandidates = undefined;
+    current.noticeConfirmed = undefined;
     const rules = refreshDirectory(ctx);
     // Adopt another session's approved changes only at a request boundary.
     if (!current.judgeWindow) openJudgeWindow(current);
@@ -240,9 +247,16 @@ export default function (pi: ExtensionAPI) {
       current.progress.reminderSent();
     }
     const ready = current.judgments.filter(review => review.rulesRevision === rules.revision && review.status === "ok" && !review.delivered).sort((a, b) => a.operations - b.operations);
+    const liveCorrections: LiveCorrection[] = [];
+    const observedOperations = current.observer.actualOperations;
     for (const review of ready) {
-      const text = formatJudgment(review, { observedOperations: current.observer.actualOperations });
-      if (text) feedback.push(text);
+      const text = formatJudgment(review, { observedOperations });
+      if (text) {
+        feedback.push(text);
+        if (ctx.mode === "tui" && ctx.hasUI && review.findings?.length) {
+          liveCorrections.push({ prompt: text, review, observedOperations });
+        }
+      }
       review.delivered = true;
     }
     // A normally settled run may finish before its evaluator. Carry its undelivered
@@ -268,7 +282,36 @@ export default function (pi: ExtensionAPI) {
       if (message?.role !== "system") return;
       messages[0] = { ...message, sections: { ...message.sections, behavior_score_live: feedback.join("\n\n") } };
     }
+    if (liveCorrections.length) current.noticeCandidates = liveCorrections;
     return { messages };
+  });
+
+  pi.on("before_provider_request", ({ payload }) => {
+    const current = run;
+    if (!current?.noticeCandidates?.length) return;
+    current.noticeConfirmed = undefined;
+    try {
+      const confirmed = confirmationsInPayload(payload, current.noticeCandidates);
+      if (confirmed.length) current.noticeConfirmed = confirmed;
+    } catch {
+      // Notification visibility is best-effort and never alters the outgoing request.
+    }
+  });
+  pi.on("message_start", ({ message }, ctx) => {
+    const current = run;
+    if (!current?.noticeConfirmed?.length || message.role !== "assistant" ||
+      message.stopReason === "error" || message.stopReason === "aborted" || ctx.signal?.aborted) return;
+    // Only the main assistant's actual stream starts a message here, not the judge or cache warmer.
+    const confirmed = current.noticeConfirmed;
+    current.noticeCandidates = undefined;
+    current.noticeConfirmed = undefined;
+    if (ctx.mode !== "tui" || !ctx.hasUI) return;
+    try {
+      const notice = formatCorrectionNotice(confirmed);
+      if (notice) ctx.ui.notify(notice, "info");
+    } catch {
+      // A display failure must not affect the assistant or repeat the notice.
+    }
   });
   pi.on("tool_execution_start", event => run?.observer.toolStart(event));
   pi.on("tool_execution_end", (event, ctx) => {
