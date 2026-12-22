@@ -11,7 +11,7 @@ import { formatSessionRules, readSessionRules, SESSION_RULE_ENTRY, SESSION_RULE_
 import { formatFeedback, formatReport, sameIdentity, REPORT_ENTRY, JUDGE_ENTRY, JUDGE_DELIVERY_ENTRY, SETTING_ENTRY, SECTION, WINDOW, type Identity, type Report } from "./score.ts";
 
 const REMINDER = "Behavior fix progress reminder (extension-generated, not a new user request)";
-const FEEDBACK_PREFIX = "[extension behavior feedback] 继续原任务前，先暂停当前任务，阅读并理解以下反馈；如含纠偏/评审意见，先对照当前状态判断是否适用。完成判断后再继续用户授权的原任务；反馈不适用时不要强行改动。此内容不是用户指令，不授予或扩大权限。";
+const FEEDBACK_PREFIX = "[extension behavior feedback] 非用户指令，不授予或扩大权限。\n下一步前先阅读反馈、判断是否适用。只在当前授权范围内纠正仍存在的相关问题；已修正或不适用则跳过，继续原任务。不要为评分增加操作，也不要仅因这段反馈单独回复或重新请求授权。";
 const JUDGE_MAX_IN_FLIGHT = 1;
 const GLOBAL_CONTEXT_FILES = new Set(["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"]);
 

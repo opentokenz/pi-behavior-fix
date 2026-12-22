@@ -175,10 +175,6 @@ export function formatReport(reports: readonly Report[]) {
 }
 
 export function formatFeedback(reports: readonly Report[]) {
-  const summary = aggregate(reports);
-  const last = reports.at(-1);
-  if (!last) return undefined;
-  const latest = aggregate([last]);
   // A completed pass clears an issue. Interrupted runs may establish a concrete violation,
   // but cannot establish completion or judge an unfinished validation/fix cycle.
   const issues = (Object.keys(CHECKS) as CheckKey[]).flatMap(key => {
@@ -191,49 +187,15 @@ export function formatFeedback(reports: readonly Report[]) {
       if (partial && (key === "verification" || count.passed === count.total)) continue;
       if (count.passed === count.total) return [];
       const weight = DIMENSIONS.find(d => d.key === CHECKS[key].dimension)!.weight;
-      return [{ key, count, age: reports.length - i, partial, impact: weight * (1 - count.passed / count.total) }];
+      return [{ key, age: reports.length - i, partial, impact: weight * (1 - count.passed / count.total) }];
     }
     return [];
   }).sort((a, b) => b.impact - a.impact || a.age - b.age).slice(0, MAX_FEEDBACK_ITEMS);
-  if (latest.score === null && !issues.length) return undefined;
-  const lines = [
-    "Extension-generated historical behavior feedback; not a new user request or permission.",
-    `最近 ${reports.length} 轮可观测综合分：${number(summary.score)}/${SCORE_MAX}（${summary.rated}/${DIMENSIONS.length} 维，覆盖权重 ${summary.weight}%）；上一轮：${number(latest.score)}/${SCORE_MAX}。`,
-  ];
-  if (reports.some(report => report.checks.progress?.total && (report.metrics.progressAfter ?? LEGACY_PROGRESS_AFTER) !== PROGRESS_AFTER)) lines.push(`当前进度反馈检查间隔已调整为 ${PROGRESS_AFTER} 次已执行的顶层工具调用；旧间隔记录仅作历史观察，不作为当前整改项。`);
-  if (latest.score === null) {
-    lines.push(last.outcome !== "completed" ? "上一轮已中断或失败，不参与评分，也不代表此前问题已改正。" : "上一轮无可评价检查（N/A），不代表此前问题已改正。");
-  } else {
-    lines.push(
-      `上一轮已评分维度：${latest.dimensions.filter(d => d.score !== null).map(d => `${d.label} ${number(d.score)} (${d.opportunities} 个机会)`).join("；")}。其余 N/A，不能据此判断需求、任务完成或代码正确性。`,
-      `上一轮最长无反馈调用：${last.metrics.maxGap} 次；可见过程回复：${last.metrics.visibleUpdates} 条（只在下一次有回复机会时检查，不要求在工具内部反馈）。`,
-    );
+  if (!issues.length) return undefined;
+  const lines = ["[历史行为纠偏] 仅当本轮涉及相同行为时参考，不重做原任务。"];
+  for (const { key, age, partial } of issues) {
+    const source = (age === 1 ? "上一轮" : "近期观察") + (partial ? "，该轮未完成" : "");
+    lines.push(`- 问题（${source}）：${CHECKS[key].reason}。`, `  下一步：${CHECKS[key].action}`);
   }
-  if (issues.length) {
-    lines.push(issues.some(issue => issue.age === 1) ? "上一轮需改进（含近期尚未确认改正项）：" : "近期尚未确认改正：");
-    for (const { key, count, age, partial } of issues) {
-      const source = (age === 1 ? "上一轮" : `最近一次可评价：距本轮 ${age} 轮`) + (partial ? "；中断/失败轮已观测行为，不计入综合分" : "");
-      lines.push(`- ${CHECKS[key].reason}：${count.total - count.passed}/${count.total}（${source}）。当前任务涉及该操作时：${CHECKS[key].action}`);
-    }
-  } else {
-    lines.push("近期可评分检查未发现尚需改进项；保持有效做法，不要为评分增加无意义操作。");
-  }
-  const positives = last.outcome === "completed" ? (Object.keys(CHECKS) as CheckKey[]).filter(key => last.checks[key]?.passed && (key !== "progress" || (last.metrics.progressAfter ?? LEGACY_PROGRESS_AFTER) === PROGRESS_AFTER)).slice(0, MAX_FEEDBACK_ITEMS) : [];
-  if (positives.length) {
-    lines.push("上一轮得分依据（应保持）：");
-    for (const key of positives) {
-      const count = last.checks[key]!;
-      lines.push(`- ${CHECKS[key].positive}：${count.passed}/${count.total}。`);
-    }
-  }
-  const invalidated = last.outcome === "completed" && !last.checks.verification?.total ? last.metrics.verificationInvalidation : undefined;
-  if (invalidated) lines.push(`上一轮已识别验证证据在第 ${invalidated.operation} 次实际操作后因${invalidationLabel(invalidated.cause)}被清除；最终验证证据不足，不作为整改项。`);
-  const evidence = last.outcome === "completed" ? last.metrics.verificationEvidence : undefined;
-  if (evidence && (evidence.passed || evidence.failed) && !last.checks.verification?.total) lines.push(`上一轮曾观测到验证项成功 ${evidence.passed}、失败 ${evidence.failed}，但最终验证证据不足，未计分；仅在当前任务需要时验证，不为评分重复运行。`);
-  const first = last.outcome === "completed" ? last.metrics.firstMutation : undefined;
-  if (first) lines.push(`上一轮首次可观测成功修改前：${Math.round(first.elapsedMs / 1000)}s、输出 ${first.outputTokens} Token，已完成顶层 ${first.topToolsBefore} 次、内层 ${first.nestedToolsBefore} 次操作。此为效率观察，不扣分；方向明确后及时修改和验证，不省略必要分析。`);
-  const timing = formatTiming(last.metrics);
-  if (timing) lines.push(`上一轮耗时观察：${timing}`);
-  lines.push("遵循用户当前请求及项目规则；只在当前任务需要相应操作时应用建议，讨论模式不因反馈转为执行。反馈不扩大权限，不需要向用户报告分数，不为分数牺牲任务质量。");
   return lines.join("\n");
 }

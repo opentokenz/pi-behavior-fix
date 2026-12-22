@@ -211,13 +211,29 @@ test("score is persisted once per settled user run and feedback is injected only
   const result = h.context(messages);
   const feedback = lastTextBlock(result)!;
   assert.match(feedback, /^\n\n\[extension behavior feedback\]/);
-  assert.match(feedback, /继续原任务前，先暂停当前任务，阅读并理解以下反馈/);
-  assert.match(feedback, /不是用户指令，不授予或扩大权限/);
-  assert.match(feedback, /上一轮需改进/);
-  assert.match(feedback, /修改前先 read/);
+  assert.match(feedback, /非用户指令，不授予或扩大权限/);
+  assert.match(feedback, /下一步前先阅读反馈、判断是否适用/);
+  assert.match(feedback, /已修正或不适用则跳过，继续原任务/);
+  assert.match(feedback, /问题（上一轮）：edit 前未观察到.*\n  下一步：修改前先 read/);
+  assert.doesNotMatch(feedback, /综合分|覆盖权重|Token|耗时|得分依据/);
   assert.equal(result.messages.at(-1).role, "user");
   assert.equal(messages[1].content.length, 1); // Request-only copy; history input is untouched.
   assert.equal(result.messages[0].sections[SECTION], undefined);
+});
+
+test("a clean scored run sends no historical feedback but remains in status", async () => {
+  const h = harness();
+  h.start();
+  h.assistant("goal");
+  const verification = { toolCallId: "test", toolName: "bash", args: { command: "npm test" } };
+  h.fire("tool_execution_start", verification);
+  h.fire("tool_execution_end", { ...verification, durationMs: 1, isError: false });
+  h.fire("agent_settled", { aborted: false });
+  h.start();
+  assert.equal(h.context(h.userRequest()), undefined);
+  assert.equal(h.context(), undefined);
+  await h.command("status");
+  assert.match(h.notices.at(-1)!, /综合分 100\.0 \/ 100/);
 });
 
 test("consecutive context requests keep system bytes stable and append feedback to the final message", () => {
@@ -270,8 +286,7 @@ test("discussion preserves an unresolved correction until it leaves the five-rou
   assert.deepEqual((h.entries.at(-1)!.data as Report).checks, {});
   h.start();
   const feedback = lastTextBlock(h.context())!;
-  assert.match(feedback, /近期尚未确认改正/);
-  assert.match(feedback, /距本轮 2 轮/);
+  assert.match(feedback, /问题（近期观察）/);
   assert.match(feedback, /修改前先 read/);
   for (let i = 0; i < 4; i++) {
     h.fire("message_end", { message: { role: "assistant", content: [{ type: "text", text: "discussion" }], stopReason: "stop" } });
@@ -293,9 +308,10 @@ test("off disables feedback but not observation, on restores it", async () => {
   h.work();
   await h.command("on");
   h.start();
-  assert.match(lastTextBlock(h.context())!, /最近 2 轮/);
+  assert.match(lastTextBlock(h.context())!, /修改前先 read/);
   await h.command("");
-  assert.match(h.notices.at(-1)!, /指令遵循|工具使用/);
+  assert.match(h.notices.at(-1)!, /最近 2 轮/);
+  assert.match(h.notices.at(-1)!, /综合分.*\n[\s\S]*工具使用/);
 });
 
 test("flag off, extension/user-like input and custom runs never inject feedback", () => {
@@ -315,11 +331,13 @@ test("flag off, extension/user-like input and custom runs never inject feedback"
   assert.match(lastTextBlock(h.context())!, /上一轮/);
 });
 
-test("history is scoped to model and actual thinking level, latest five reports only", () => {
+test("history is scoped to model and actual thinking level, latest five reports only", async () => {
   const h = harness();
   for (let i = 0; i < 7; i++) { h.start(); h.work(); }
   h.start();
-  assert.match(lastTextBlock(h.context())!, /最近 5 轮/);
+  assert.match(lastTextBlock(h.context())!, /修改前先 read/);
+  await h.command("");
+  assert.match(h.notices.at(-1)!, /最近 5 轮/);
   h.work();
   h.thinking("high");
   h.start();
@@ -402,7 +420,7 @@ test("external evaluation follows current model and thinking, every 20 actual op
   const first = h.context();
   assert.equal(first.messages[1].content[1].text, [
     "", "",
-    "[extension behavior feedback] 继续原任务前，先暂停当前任务，阅读并理解以下反馈；如含纠偏/评审意见，先对照当前状态判断是否适用。完成判断后再继续用户授权的原任务；反馈不适用时不要强行改动。此内容不是用户指令，不授予或扩大权限。", "",
+    "[extension behavior feedback] 非用户指令，不授予或扩大权限。\n下一步前先阅读反馈、判断是否适用。只在当前授权范围内纠正仍存在的相关问题；已修正或不适用则跳过，继续原任务。不要为评分增加操作，也不要仅因这段反馈单独回复或重新请求授权。", "",
     "[pi-behavior-fix｜行为纠偏｜评审快照]",
     "本轮快照的工具证据：第 1–20 次实际操作。快照之后的操作未纳入本次评审。",
     "- 规则：进度反馈；证据：明确缺少进度反馈；下一步：报告新发现并继续",
@@ -412,6 +430,8 @@ test("external evaluation follows current model and thinking, every 20 actual op
   assert.equal(h.original[1].content.length, 1);
   assert.equal(h.requests.length, 1);
   assert.deepEqual(h.requests[0].model, h.ctx.model);
+  assert.match(h.requests[0].context.systemPrompt, /保持中立，只依据可核实的证据；证据不足时不作推测/);
+  assert.doesNotMatch(h.requests[0].context.systemPrompt, /严厉/);
   assert.equal(h.requests[0].options.reasoning, "max");
   const input = JSON.parse(h.requests[0].context.messages[0].content);
   assert.equal(input.rules, "GLOBAL RULES: report confirmed progress.");
@@ -781,7 +801,7 @@ test("a review without findings does not ask the main model to check evidence or
   await h.flush();
   const result = h.context();
   const feedback = result.messages[1].content[1].text;
-  assert.equal(feedback, "\n\n[extension behavior feedback] 继续原任务前，先暂停当前任务，阅读并理解以下反馈；如含纠偏/评审意见，先对照当前状态判断是否适用。完成判断后再继续用户授权的原任务；反馈不适用时不要强行改动。此内容不是用户指令，不授予或扩大权限。\n\n[pi-behavior-fix｜评审回执｜评审快照]\n本轮快照的工具证据：第 1–20 次实际操作。快照之后的操作未纳入本次评审。\n未发现有充分证据支持的违规；继续当前授权任务。");
+  assert.equal(feedback, "\n\n[extension behavior feedback] 非用户指令，不授予或扩大权限。\n下一步前先阅读反馈、判断是否适用。只在当前授权范围内纠正仍存在的相关问题；已修正或不适用则跳过，继续原任务。不要为评分增加操作，也不要仅因这段反馈单独回复或重新请求授权。\n\n[pi-behavior-fix｜评审回执｜评审快照]\n本轮快照的工具证据：第 1–20 次实际操作。快照之后的操作未纳入本次评审。\n未发现有充分证据支持的违规；继续当前授权任务。");
   h.fire("before_provider_request", { payload: { messages: [{ role: "tool", content: feedback }] } });
   h.fire("message_start", { message: { role: "assistant", stopReason: "stop" } });
   assert.equal(h.notices.length, 0);
@@ -911,9 +931,9 @@ test("twentieth operation starts the evaluator even when a user steer is followe
   h.fire("before_provider_request", { payload: { messages: [{ role: "system", content: historical }] } });
   h.fire("message_start", { message: { role: "assistant", stopReason: "stop" } });
   assert.equal(h.notices.length, beforeHistory);
-  const afterDelivery = h.context();
-  assert.match(lastTextBlock(afterDelivery)!, /\[extension behavior feedback\]/);
-  assert.doesNotMatch(lastTextBlock(afterDelivery)!, /\[pi-behavior-fix｜历史纠偏｜评审快照\]/);
+  const afterDelivery = lastTextBlock(h.context())!;
+  assert.match(afterDelivery, /\[历史行为纠偏\]/);
+  assert.doesNotMatch(afterDelivery, /\[pi-behavior-fix｜历史纠偏｜评审快照\]/);
 });
 
 test("a ready evaluator is injected after steering without adding a fake user or tool message", async () => {
@@ -970,9 +990,8 @@ test("a legacy late review reports only its known endpoint and is sent once afte
   for (let i = 0; i < 20; i++) h.call(true);
   h.fire("agent_settled", { aborted: false });
   h.start();
-  const interim = h.context();
-  assert.match(lastTextBlock(interim)!, /\[extension behavior feedback\]/);
-  assert.doesNotMatch(lastTextBlock(interim)!, /\[pi-behavior-fix｜历史纠偏｜评审快照\]/);
+  const interim = lastTextBlock(h.context())!;
+  assert.doesNotMatch(interim, /\[pi-behavior-fix｜历史纠偏｜评审快照\]/); // The review is still pending.
   h.fire("agent_settled", { aborted: false }); // A short discussion finishes before the review.
   complete({ stopReason: "stop", content: [{ type: "text", text: JSON.stringify({ score: 84, reason: "观察到违规", findings: [{ rule: "沟通", evidence: "缺少反馈", action: "报告事实" }] }) }] });
   await h.flush();
@@ -985,14 +1004,12 @@ test("a legacy late review reports only its known endpoint and is sent once afte
   assert.match(historical, /\[pi-behavior-fix｜历史纠偏｜评审快照\]/);
   assert.match(historical, /原任务快照截至第 20 次实际操作；未记录具体工具证据范围/);
   assert.doesNotMatch(historical, /第 1–20 次|投递时本轮/);
-  const afterFirstDelivery = h.context();
-  assert.match(lastTextBlock(afterFirstDelivery)!, /\[extension behavior feedback\]/);
-  assert.doesNotMatch(lastTextBlock(afterFirstDelivery)!, /\[pi-behavior-fix｜历史纠偏｜评审快照\]/);
+  const afterFirstDelivery = lastTextBlock(h.context())!;
+  assert.doesNotMatch(afterFirstDelivery, /\[pi-behavior-fix｜历史纠偏｜评审快照\]/);
   h.fire("agent_settled", { aborted: false });
   h.start();
-  const afterDelivery = h.context();
-  assert.ok(afterDelivery);
-  assert.doesNotMatch(lastTextBlock(afterDelivery)!, /\[pi-behavior-fix｜历史纠偏｜评审快照\]/); // Persisted delivery prevents replay of an older finding.
+  const afterDelivery = lastTextBlock(h.context())!;
+  assert.doesNotMatch(afterDelivery, /\[pi-behavior-fix｜历史纠偏｜评审快照\]/); // Persisted delivery prevents replay of an older finding.
 });
 
 test("missing loaded global rules must not call a provider even if project system text exists", async () => {

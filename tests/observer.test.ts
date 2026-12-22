@@ -41,7 +41,10 @@ test("observed reply timing and top-level tools remain separate from scores", ()
   assert.deepEqual(report.metrics.modelReplyTime, { count: 2, totalMs: 4600, maxMs: 3400 });
   assert.deepEqual(report.metrics.toolTime, { count: 2, totalMs: 801, maxMs: 800 });
   assert.match(formatReport([report]), /模型回复 2 次，累计 4\.6s，最长 3\.4s/);
-  assert.match(formatFeedback([report])!, /顶层工具 2 次，累计 0\.8s，最长 0\.8s/);
+  assert.match(formatReport([report]), /顶层工具 2 次，累计 0\.8s，最长 0\.8s/);
+  const feedback = formatFeedback([report])!;
+  assert.match(feedback, /下一步：修改前先 read/);
+  assert.doesNotMatch(feedback, /耗时|累计|Token|得分依据|覆盖权重/);
   const old = { ...report, metrics: { ...report.metrics, modelReplyTime: undefined, toolTime: undefined } };
   assert.deepEqual(aggregate([report]), aggregate([old]));
   assert.doesNotMatch(formatReport([old]), /耗时观察/);
@@ -114,7 +117,7 @@ test("old ten-call progress reports do not trigger current corrections or mix wi
   const old = { ...now, metrics: { ...now.metrics, progressAfter: 10 }, checks: { ...now.checks, progress: { passed: 0, total: 1 } } };
   assert.deepEqual(aggregate([old]).checks.progress, { passed: 0, total: 1 });
   assert.deepEqual(aggregate([old, now]).checks.progress, { passed: 1, total: 1 });
-  assert.doesNotMatch(formatFeedback([old])!, /下一次继续调用工具时没有可见反馈/);
+  assert.equal(formatFeedback([old]), undefined);
   assert.match(formatReport([old, now]), /不同进度反馈检查间隔/);
 });
 
@@ -164,7 +167,7 @@ test("invalidated verification proof records the operation and cause for /b-fix 
   assert.deepEqual(unknown.metrics.verificationInvalidation, { operation: 7, cause: "unknown-bash" });
   assert.match(formatReport([unknown]), /第 7 次实际操作后被清除：未识别的 Bash 操作/);
   assert.match(formatReport([unknown]), /最终验证按无有效证据处理/);
-  assert.match(formatFeedback([unknown])!, /已识别验证证据在第 7 次实际操作后因未识别的 Bash 操作.*被清除/);
+  assert.equal(formatFeedback([unknown]), undefined);
 
   const mutation = harness();
   mutation.assistant("goal");
@@ -226,9 +229,7 @@ test("aggregate excludes aborted runs and renormalizes only observed dimensions"
   assert.equal(summary.weight, 10);
   assert.equal(summary.score, 0);
   assert.match(formatFeedback([bad])!, /修改前先 read/);
-  assert.match(formatFeedback([bad, aborted])!, /上一轮已中断或失败/);
-  assert.match(formatFeedback([bad, aborted])!, /修改前先 read/);
-  assert.doesNotMatch(formatFeedback([bad, aborted])!, /上一轮得分依据/);
+  assert.match(formatFeedback([bad, aborted])!, /问题（近期观察）.*\n  下一步：修改前先 read/);
 });
 
 test("feedback clears issues after a successful opportunity for the same check, without persisting raw data", () => {
@@ -240,11 +241,10 @@ test("feedback clears issues after a successful opportunity for the same check, 
   good.assistant("goal");
   good.tool("read", { path: "secret.ts" });
   good.tool("edit", { path: "secret.ts" });
-  const feedback = formatFeedback([bad, good.finish()])!;
-  assert.match(feedback, /未发现尚需改进项/);
-  assert.match(feedback, /edit 前观察到本轮成功读写该文件：1\/1/);
-  assert.match(feedback, /最长无反馈调用/);
-  assert.doesNotMatch(feedback, /修改前先 read/);
+  const completed = good.finish();
+  assert.equal(aggregate([completed]).score, 100);
+  assert.equal(formatFeedback([completed]), undefined);
+  assert.equal(formatFeedback([bad, completed]), undefined);
   assert.doesNotMatch(JSON.stringify(bad), /secret\.ts|SECRET|PRIVATE/);
 });
 
@@ -259,18 +259,13 @@ test("an unscored discussion and unrelated scored read do not clear an earlier m
   discussion.assistant("discussion", false);
   const chat = discussion.finish();
   const feedback = formatFeedback([bad, chat])!;
-  assert.match(feedback, /上一轮：N\/A/);
-  assert.match(feedback, /近期尚未确认改正/);
-  assert.match(feedback, /距本轮 2 轮/);
-  assert.match(feedback, /复杂任务开始前简述目标/);
-  assert.match(feedback, /讨论模式不因反馈转为执行/);
+  assert.match(feedback, /仅当本轮涉及相同行为时参考，不重做原任务/);
+  assert.match(feedback, /问题（近期观察）.*\n  下一步：复杂任务开始前简述目标/);
   const readOnly = harness();
   readOnly.assistant("inspect");
   readOnly.tool("read", { path: "other" });
   const later = formatFeedback([bad, chat, readOnly.finish()])!;
-  assert.match(later, /距本轮 3 轮/);
-  assert.match(later, /复杂任务开始前简述目标/);
-  assert.doesNotMatch(later, /上一轮需改进/);
+  assert.equal(later, feedback); // No new evidence for the check; elapsed turns add no text.
 });
 
 test("an aborted pass does not clear a historical issue, a completed pass does", () => {
@@ -325,7 +320,7 @@ test("actual codemode children count as evidence and are not double-counted", ()
   assert.equal(r.metrics.firstMutation?.nestedToolsBefore, 1);
   assert.equal(r.metrics.firstMutation?.outputTokens, 2);
   assert.match(formatReport([r]), /内层实际调用 5\/6/);
-  assert.match(formatFeedback([r])!, /效率观察，不扣分/);
+  assert.doesNotMatch(formatFeedback([r])!, /首个观测到的成功修改前|Token/);
 });
 
 test("overlapping identical nested reads are a duplicate, sequential ones are not", () => {
@@ -438,14 +433,14 @@ test("unfinished rounds retain witnessed violations but never award scores or gr
   assert.match(formatReport([aborted]), /使用 read 检查文本：0\/1 次/);
   assert.match(formatReport([aborted]), /可识别验证命令成功退出：0\/1 次/);
   const feedback = formatFeedback([aborted])!;
-  assert.match(feedback, /中断\/失败轮已观测行为，不计入综合分/);
+  assert.match(feedback, /问题（上一轮，该轮未完成）/);
   assert.match(feedback, /优先 read 检查文本文件/);
   assert.doesNotMatch(feedback, /排查失败并重新运行验证/);
   const correction = harness();
   correction.assistant("goal");
   correction.tool("read", { path: "a" });
   assert.match(formatFeedback([aborted, correction.finish(true)])!, /优先 read 检查文本文件/);
-  assert.doesNotMatch(formatFeedback([aborted, correction.finish()])!, /优先 read 检查文本文件/);
+  assert.equal(formatFeedback([aborted, correction.finish()]), undefined);
 });
 
 test("AND-chained known validations are one verified group, not inferred per-step results", () => {
@@ -514,7 +509,9 @@ test("final verification report compares exact named commands to exit evidence i
   h.assistant("- `npm test`：未通过。\nRan `npm run typecheck` — passed.", false);
   const corrected = h.finish();
   assert.deepEqual(corrected.checks.verificationReport, { passed: 2, total: 2 });
-  assert.doesNotMatch(formatFeedback([bad, corrected])!, /实际退出证据矛盾/);
+  const feedback = formatFeedback([bad, corrected])!;
+  assert.match(feedback, /最近一次可识别的验证命令未成功/);
+  assert.doesNotMatch(feedback, /实际退出证据矛盾/);
 });
 
 test("verification report uses latest known exit, not prior failures or invalidated evidence", () => {
@@ -582,7 +579,7 @@ test("only consecutive comparable process updates count exact repetition", () =>
   h.assistant("已找到实际规则，下一步修改。", false);
   const report = h.finish();
   assert.deepEqual(report.checks.progressText, { passed: 1, total: 2 });
-  assert.match(formatFeedback([report])!, /原样重复上一条过程反馈：1\/2/);
+  assert.match(formatFeedback([report])!, /原样重复上一条过程反馈。/);
   assert.doesNotMatch(JSON.stringify(report), /正在检查现有实现|已找到实际规则/);
 });
 

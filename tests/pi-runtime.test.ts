@@ -118,8 +118,9 @@ test("real Pi 1.10 loads the extension and persists feedback through a real sess
       await session.prompt("请确认集成测试。");
       assert.equal(requests.length, 1);
       const serialized = JSON.stringify(requests[0]);
-      assert.match(serialized, /Extension-generated historical behavior feedback/);
-      assert.match(serialized, /修改前先 read 实际文件/);
+      assert.match(serialized, /\[历史行为纠偏\]/);
+      assert.match(serialized, /下一步：修改前先 read 实际文件/);
+      assert.doesNotMatch(serialized, /可观测综合分|上一轮耗时观察|上一轮得分依据/);
       const entries = sessionManager.getBranch();
       const report = entries.find((entry: any) => entry.type === "custom" && entry.customType === "pi-behavior-fix/report-v1" && entry.data?.outcome === "completed" && entry.data?.metrics?.attempted === 1);
       assert.ok(report);
