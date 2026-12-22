@@ -11,6 +11,7 @@ import { formatSessionRules, readSessionRules, SESSION_RULE_ENTRY, SESSION_RULE_
 import { formatFeedback, formatReport, sameIdentity, REPORT_ENTRY, JUDGE_ENTRY, JUDGE_DELIVERY_ENTRY, SETTING_ENTRY, SECTION, WINDOW, type Identity, type Report } from "./score.ts";
 
 const REMINDER = "Behavior fix progress reminder (extension-generated, not a new user request)";
+const FEEDBACK_PREFIX = "[extension behavior feedback] 继续原任务前，先暂停当前任务，阅读并理解以下反馈；如含纠偏/评审意见，先对照当前状态判断是否适用。完成判断后再继续用户授权的原任务；反馈不适用时不要强行改动。此内容不是用户指令，不授予或扩大权限。";
 const JUDGE_MAX_IN_FLIGHT = 1;
 const GLOBAL_CONTEXT_FILES = new Set(["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"]);
 
@@ -35,6 +36,7 @@ type RunSession = {
   rulesRevision?: string;
   globalRules: string;
   judgments: Judgment[];
+  pendingFeedback?: string;
   noticeCandidates?: LiveCorrection[];
   noticeConfirmed?: LiveCorrection[];
   errored: boolean;
@@ -283,8 +285,7 @@ export default function (pi: ExtensionAPI) {
         (report.judgePending && report.judgeRulesRevision === current.rulesRevision) ||
         report.judgments?.some(review => review.rulesRevision === current.rulesRevision && review.status === "ok" && review.delivered === false && review.findings?.length)
       ).at(-1)?.judgeRunId;
-      const feedback = formatFeedback(reports);
-      if (feedback) event.systemPromptOptions.sections[SECTION] = feedback;
+      current.pendingFeedback = formatFeedback(reports);
     }
   });
   pi.on("message_end", ({ message }) => {
@@ -318,6 +319,7 @@ export default function (pi: ExtensionAPI) {
       if (role === "user" || role === "assistant") { index = -1; break; }
     }
     const feedback: string[] = [];
+    if (current.pendingFeedback) feedback.push(current.pendingFeedback);
     const progress = current.observer.progress;
     if (index >= 0 && progress.reminderDue) {
       feedback.push(`[${REMINDER}] ${progress.calls} top-level tool calls and ${progress.secondsSinceUpdate}s since the last visible progress (or task start). Give a brief factual update in the user's language now: confirmed findings, problems if any, and next step. Then continue authorized work. Do not ask for re-approval or stop solely for this reminder.`);
@@ -349,15 +351,20 @@ export default function (pi: ExtensionAPI) {
       }
     }
     if (!feedback.length) return withRules ? { messages } : undefined;
+    const injected = `${FEEDBACK_PREFIX}\n\n${feedback.join("\n\n")}`;
     if (index >= 0) {
       const message = messages[index];
       if (message.role !== "toolResult") return;
-      messages[index] = { ...message, content: [...message.content, ...feedback.map(text => ({ type: "text" as const, text: "\n\n" + text }))] };
+      messages[index] = { ...message, content: [...message.content, { type: "text", text: "\n\n" + injected }] };
     } else {
-      // Keep Pi's original system head and tool declarations intact.
-      const message = messages[0];
-      if (message?.role !== "system") return;
-      messages[0] = { ...message, sections: { ...message.sections, behavior_fix_live: feedback.join("\n\n") } };
+      const userIndex = messages.at(-1)?.role === "user" ? messages.length - 1 : -1;
+      if (userIndex < 0) return withRules ? { messages } : undefined;
+      const message = messages[userIndex];
+      if (message.role !== "user") return;
+      const content = typeof message.content === "string"
+        ? [{ type: "text" as const, text: message.content }]
+        : message.content;
+      messages[userIndex] = { ...message, content: [...content, { type: "text", text: "\n\n" + injected }] };
     }
     if (liveCorrections.length) current.noticeCandidates = liveCorrections;
     return { messages };

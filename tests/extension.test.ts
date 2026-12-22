@@ -32,6 +32,10 @@ function editDirectoryRules(cwd: string, rules: string[]) {
   writeFileSync(path, "# 目录规则\n\n" + rules.map(text => `- ${text}\n`).join(""), { mode: 0o600 });
 }
 
+function lastTextBlock(result: any) {
+  return result?.messages.at(-1)?.content?.at(-1)?.text as string | undefined;
+}
+
 function harness(flag = "on", judgeModel = "off", judgeThinking = "same", judgeAfter = "20", directoryRulesTarget?: string, workspace = isolatedWorkspace(), legacyTarget?: string, judgeLimits: { maxReviews?: string; tokenBudget?: string } = {}) {
   const handlers = new Map<string, (args: any, ctx: any) => any>();
   const entries: { type: "custom"; customType: string; data: any }[] = [];
@@ -113,8 +117,12 @@ function harness(flag = "on", judgeModel = "off", judgeThinking = "same", judgeA
   };
   const assistant = (text = "") => fire("message_end", { message: { role: "assistant", content: [...(text ? [{ type: "text", text }] : [{ type: "thinking" }]), { type: "toolCall" }] } });
   const original = [{ role: "system", content: "", timestamp: 0, sections: { project_context: "GLOBAL RULES: report confirmed progress.\nPRIVATE PROJECT RULES" } }, { role: "toolResult", toolCallId: "1", content: [{ type: "text", text: "actual result" }] }];
+  const userRequest = (text = "new request") => [
+    { role: "system", content: "base", timestamp: 0, sections: { project_context: "GLOBAL RULES: report confirmed progress." } },
+    { role: "user", content: [{ type: "text", text }], timestamp: 1 },
+  ];
   const context = (messages: any[] = original) => fire("context_with_system", { messages });
-  return { entries, notices, requests, selectCalls, flush: () => new Promise<void>(resolve => setImmediate(resolve)), response: (raw: string) => { response = raw; }, start, work, fire, ctx, call, assistant, context, original, thinking: (value: string) => { thinking = value; }, idle: (value: boolean) => { idle = value; }, onSelect: (handler: (title: string, options: string[]) => string | undefined) => { selectHandler = handler; }, command: (args: string) => command!(args, ctx) };
+  return { entries, notices, requests, selectCalls, flush: () => new Promise<void>(resolve => setImmediate(resolve)), response: (raw: string) => { response = raw; }, start, work, fire, ctx, call, assistant, context, original, userRequest, thinking: (value: string) => { thinking = value; }, idle: (value: boolean) => { idle = value; }, onSelect: (handler: (title: string, options: string[]) => string | undefined) => { selectHandler = handler; }, command: (args: string) => command!(args, ctx) };
 }
 
 test("live progress reminds once at fourteen calls and never blocks a forty-five-call silence", t => {
@@ -191,34 +199,86 @@ test("b-fix off disables live reminders, leaving scoring active; extension runs 
   assert.ok(h.context());
 });
 
-test("score is persisted once per settled user run and feedback is injected into the next start", () => {
+test("score is persisted once per settled user run and feedback is injected only at request tail", () => {
   const h = harness();
   assert.deepEqual(h.start(), { other: "keep" });
   h.work();
   h.fire("agent_settled", { aborted: false });
   assert.equal(h.entries.filter(e => e.customType === REPORT_ENTRY).length, 1);
   const sections = h.start();
-  assert.match(sections[SECTION], /上一轮需改进/);
-  assert.match(sections[SECTION], /修改前先 read/);
-  assert.equal(sections.other, "keep");
+  assert.deepEqual(sections, { other: "keep" }); // Stale behavior_fix section was removed.
+  const messages = h.userRequest();
+  const result = h.context(messages);
+  const feedback = lastTextBlock(result)!;
+  assert.match(feedback, /^\n\n\[extension behavior feedback\]/);
+  assert.match(feedback, /继续原任务前，先暂停当前任务，阅读并理解以下反馈/);
+  assert.match(feedback, /不是用户指令，不授予或扩大权限/);
+  assert.match(feedback, /上一轮需改进/);
+  assert.match(feedback, /修改前先 read/);
+  assert.equal(result.messages.at(-1).role, "user");
+  assert.equal(messages[1].content.length, 1); // Request-only copy; history input is untouched.
+  assert.equal(result.messages[0].sections[SECTION], undefined);
+});
+
+test("consecutive context requests keep system bytes stable and append feedback to the final message", () => {
+  const h = harness();
+  h.start(); h.work();
+  h.fire("agent_settled", { aborted: false });
+  h.start();
+
+  const userMessages = h.userRequest();
+  const first = h.context(userMessages);
+  assert.equal(first.messages.at(-1).role, "user");
+  assert.match(lastTextBlock(first)!, /^\n\n\[extension behavior feedback\]/);
+  assert.equal(userMessages[1].content.length, 1);
+
+  const toolMessages = [userMessages[0], { role: "toolResult", toolCallId: "next", content: [{ type: "text", text: "tool output" }] }];
+  const second = h.context(toolMessages);
+  assert.equal(JSON.stringify(second.messages[0]), JSON.stringify(first.messages[0]));
+  assert.equal(second.messages.at(-1).role, "toolResult");
+  assert.match(lastTextBlock(second)!, /^\n\n\[extension behavior feedback\]/);
+  assert.equal(toolMessages[1].content.length, 1);
+});
+
+test("four user rounds with tool requests keep the serialized system prompt byte-stable", () => {
+  const h = harness();
+  const serializedSystems: string[] = [];
+  for (let turn = 0; turn < 4; turn++) {
+    h.start();
+    const userMessages = h.userRequest(`round ${turn}`);
+    const userRequest = h.context(userMessages);
+    serializedSystems.push(JSON.stringify(userRequest?.messages[0] ?? userMessages[0]));
+    if (turn > 0) assert.match(lastTextBlock(userRequest)!, /^\n\n\[extension behavior feedback\]/);
+
+    const toolMessages = [userMessages[0], { role: "toolResult", toolCallId: `round-${turn}`, content: [{ type: "text", text: "tool output" }] }];
+    const toolRequest = h.context(toolMessages);
+    serializedSystems.push(JSON.stringify(toolRequest?.messages[0] ?? toolMessages[0]));
+    if (turn > 0) assert.match(lastTextBlock(toolRequest)!, /^\n\n\[extension behavior feedback\]/);
+    h.work(); // Each user round includes a completed tool call and settled report.
+  }
+  assert.equal(serializedSystems.length, 8);
+  assert.ok(serializedSystems.every(system => system === serializedSystems[0]));
 });
 
 test("discussion preserves an unresolved correction until it leaves the five-round window", () => {
   const h = harness();
   h.start(); h.work();
-  assert.match(h.start()[SECTION], /修改前先 read/);
+  assert.deepEqual(h.start(), { other: "keep" });
+  assert.match(lastTextBlock(h.context())!, /修改前先 read/);
   h.fire("message_end", { message: { role: "assistant", content: [{ type: "text", text: "discussion" }], stopReason: "stop" } });
   h.fire("agent_settled", { aborted: false });
   assert.deepEqual((h.entries.at(-1)!.data as Report).checks, {});
-  const section = h.start()[SECTION];
-  assert.match(section, /近期尚未确认改正/);
-  assert.match(section, /距本轮 2 轮/);
-  assert.match(section, /修改前先 read/);
+  h.start();
+  const feedback = lastTextBlock(h.context())!;
+  assert.match(feedback, /近期尚未确认改正/);
+  assert.match(feedback, /距本轮 2 轮/);
+  assert.match(feedback, /修改前先 read/);
   for (let i = 0; i < 4; i++) {
     h.fire("message_end", { message: { role: "assistant", content: [{ type: "text", text: "discussion" }], stopReason: "stop" } });
     h.fire("agent_settled", { aborted: false });
-    const next = h.start()[SECTION];
-    if (i < 3) assert.match(next, /修改前先 read/);
+    h.start();
+    const next = h.context();
+    if (i < 3) assert.match(lastTextBlock(next)!, /修改前先 read/);
     else assert.equal(next, undefined);
   }
 });
@@ -228,10 +288,12 @@ test("off disables feedback but not observation, on restores it", async () => {
   h.start(); h.work();
   await h.command("off");
   assert.equal(h.entries.at(-1)!.customType, SETTING_ENTRY);
-  assert.equal(h.start()[SECTION], undefined);
+  h.start();
+  assert.equal(h.context(), undefined);
   h.work();
   await h.command("on");
-  assert.match(h.start()[SECTION], /最近 2 轮/);
+  h.start();
+  assert.match(lastTextBlock(h.context())!, /最近 2 轮/);
   await h.command("");
   assert.match(h.notices.at(-1)!, /指令遵循|工具使用/);
 });
@@ -239,27 +301,34 @@ test("off disables feedback but not observation, on restores it", async () => {
 test("flag off, extension/user-like input and custom runs never inject feedback", () => {
   const disabled = harness("off");
   disabled.start(); disabled.work();
-  assert.equal(disabled.start()[SECTION], undefined);
+  disabled.start();
+  assert.equal(disabled.context(), undefined);
   const h = harness();
   h.start(); h.work();
-  assert.equal(h.start("extension")[SECTION], undefined);
+  h.start("extension");
+  assert.equal(h.context(), undefined);
   h.work();
   assert.equal(h.entries.filter(e => e.customType === REPORT_ENTRY).length, 1);
-  assert.equal(h.start("extension", "custom")[SECTION], undefined);
-  assert.match(h.start("rpc")[SECTION], /上一轮/);
+  h.start("extension", "custom");
+  assert.equal(h.context(), undefined);
+  h.start("rpc");
+  assert.match(lastTextBlock(h.context())!, /上一轮/);
 });
 
 test("history is scoped to model and actual thinking level, latest five reports only", () => {
   const h = harness();
   for (let i = 0; i < 7; i++) { h.start(); h.work(); }
-  assert.match(h.start()[SECTION], /最近 5 轮/);
+  h.start();
+  assert.match(lastTextBlock(h.context())!, /最近 5 轮/);
   h.work();
   h.thinking("high");
-  assert.equal(h.start()[SECTION], undefined);
+  h.start();
+  assert.equal(h.context(), undefined);
   h.work();
   h.ctx.model.id = "other";
   h.thinking("max");
-  assert.equal(h.start()[SECTION], undefined);
+  h.start();
+  assert.equal(h.context(), undefined);
 });
 
 test("session changes clear transient observer and history comes only from current branch", () => {
@@ -271,10 +340,12 @@ test("session changes clear transient observer and history comes only from curre
   h.fire("session_tree");
   h.work();
   assert.equal(h.entries.length, 0);
-  assert.equal(h.start()[SECTION], undefined);
+  h.start();
+  assert.equal(h.context(), undefined);
   h.entries.push({ type: "custom", customType: REPORT_ENTRY, data: stored });
   h.fire("session_start");
-  assert.match(h.start()[SECTION], /上一轮/);
+  h.start();
+  assert.match(lastTextBlock(h.context())!, /上一轮/);
 });
 
 
@@ -292,13 +363,15 @@ test("text observations enter historical feedback and off leaves both checks act
   const report = h.entries.at(-1)!.data as Report;
   assert.deepEqual(report.checks.verificationReport, { passed: 0, total: 1 });
   assert.deepEqual(report.checks.progressText, { passed: 0, total: 1 });
-  const section = h.start()[SECTION];
-  assert.match(section, /实际退出证据矛盾/);
-  assert.match(section, /原样重复上一条过程反馈/);
-  assert.doesNotMatch(section, /npm test|正在检查/);
+  h.start();
+  const feedback = lastTextBlock(h.context())!;
+  assert.match(feedback, /实际退出证据矛盾/);
+  assert.match(feedback, /原样重复上一条过程反馈/);
+  assert.doesNotMatch(feedback, /npm test|正在检查/);
   h.fire("agent_settled", { aborted: false });
   await h.command("off");
-  assert.equal(h.start()[SECTION], undefined);
+  h.start();
+  assert.equal(h.context(), undefined);
   h.assistant("正在检查。");
   h.call();
   h.assistant("正在检查。");
@@ -329,6 +402,7 @@ test("external evaluation follows current model and thinking, every 20 actual op
   const first = h.context();
   assert.equal(first.messages[1].content[1].text, [
     "", "",
+    "[extension behavior feedback] 继续原任务前，先暂停当前任务，阅读并理解以下反馈；如含纠偏/评审意见，先对照当前状态判断是否适用。完成判断后再继续用户授权的原任务；反馈不适用时不要强行改动。此内容不是用户指令，不授予或扩大权限。", "",
     "[pi-behavior-fix｜行为纠偏｜评审快照]",
     "本轮快照的工具证据：第 1–20 次实际操作。快照之后的操作未纳入本次评审。",
     "- 规则：进度反馈；证据：明确缺少进度反馈；下一步：报告新发现并继续",
@@ -417,11 +491,9 @@ test("TUI shows a fresh correction only when present in the request and the main
   assert.equal(h.notices.length, 0);
   beforeRequest(feedback);
   modelStarts();
-  assert.deepEqual(h.notices, [[
-    "[pi-behavior-fix] 已提醒模型纠偏（尚未确认修正）",
-    "本轮快照的工具证据：第 1–2 次实际操作。投递时本轮已完成 5 次实际操作；快照后第 3–5 次未纳入本次评审。",
-    "- 规则：进度反馈；证据：明确缺少进度反馈；请模型：报告新发现并继续",
-  ].join("\n")]);
+  assert.equal(h.notices.length, 1);
+  assert.match(h.notices[0]!, /第 1–2 次实际操作。投递时本轮已完成 5 次实际操作/);
+  assert.match(h.notices[0]!, /报告新发现并继续/);
   beforeRequest(feedback);
   modelStarts();
   assert.equal(h.notices.length, 1);
@@ -709,7 +781,7 @@ test("a review without findings does not ask the main model to check evidence or
   await h.flush();
   const result = h.context();
   const feedback = result.messages[1].content[1].text;
-  assert.equal(feedback, "\n\n[pi-behavior-fix｜评审回执｜评审快照]\n本轮快照的工具证据：第 1–20 次实际操作。快照之后的操作未纳入本次评审。\n未发现有充分证据支持的违规；继续当前授权任务。");
+  assert.equal(feedback, "\n\n[extension behavior feedback] 继续原任务前，先暂停当前任务，阅读并理解以下反馈；如含纠偏/评审意见，先对照当前状态判断是否适用。完成判断后再继续用户授权的原任务；反馈不适用时不要强行改动。此内容不是用户指令，不授予或扩大权限。\n\n[pi-behavior-fix｜评审回执｜评审快照]\n本轮快照的工具证据：第 1–20 次实际操作。快照之后的操作未纳入本次评审。\n未发现有充分证据支持的违规；继续当前授权任务。");
   h.fire("before_provider_request", { payload: { messages: [{ role: "tool", content: feedback }] } });
   h.fire("message_start", { message: { role: "assistant", stopReason: "stop" } });
   assert.equal(h.notices.length, 0);
@@ -828,8 +900,8 @@ test("twentieth operation starts the evaluator even when a user steer is followe
   await h.command("");
   assert.match(h.notices.at(-1)!, /成功 1 次，尚无返回记录 0 次/);
   h.start();
-  const next = h.context([{ role: "system", content: "base", timestamp: 0 }, { role: "user", content: "next task", timestamp: 1 }]);
-  const historical = next.messages[0].sections.behavior_fix_live;
+  const next = h.context([{ role: "system", content: "base", timestamp: 0 }, { role: "user", content: [{ type: "text", text: "next task" }], timestamp: 1 }]);
+  const historical = lastTextBlock(next)!;
   assert.match(historical, /\[pi-behavior-fix｜历史纠偏｜评审快照\]/);
   assert.match(historical, /原任务快照的工具证据：第 1–20 次实际操作。快照之后的操作未纳入本次评审。/);
   assert.match(historical, /证据：缺少反馈；参考做法：及时报告/);
@@ -839,7 +911,9 @@ test("twentieth operation starts the evaluator even when a user steer is followe
   h.fire("before_provider_request", { payload: { messages: [{ role: "system", content: historical }] } });
   h.fire("message_start", { message: { role: "assistant", stopReason: "stop" } });
   assert.equal(h.notices.length, beforeHistory);
-  assert.equal(h.context(), undefined);
+  const afterDelivery = h.context();
+  assert.match(lastTextBlock(afterDelivery)!, /\[extension behavior feedback\]/);
+  assert.doesNotMatch(lastTextBlock(afterDelivery)!, /\[pi-behavior-fix｜历史纠偏｜评审快照\]/);
 });
 
 test("a ready evaluator is injected after steering without adding a fake user or tool message", async () => {
@@ -848,11 +922,13 @@ test("a ready evaluator is injected after steering without adding a fake user or
   for (let i = 0; i < 20; i++) h.call(true);
   h.fire("message_end", { message: { role: "user", content: "steer" } });
   await h.flush();
-  const messages = [...h.original, { role: "user", content: "steer", timestamp: 1 }];
+  const messages = [...h.original, { role: "user", content: [{ type: "text", text: "steer" }], timestamp: 1 }];
   const result = h.context(messages);
-  assert.match(result.messages[0].sections.behavior_fix_live, /\[pi-behavior-fix｜行为纠偏｜评审快照\]/);
+  assert.match(lastTextBlock(result)!, /\[extension behavior feedback\]/);
+  assert.match(lastTextBlock(result)!, /\[pi-behavior-fix｜行为纠偏｜评审快照\]/);
   assert.equal(result.messages[0].sections.project_context, h.original[0].sections!.project_context);
-  assert.deepEqual(result.messages.slice(1), messages.slice(1));
+  assert.deepEqual(result.messages.slice(1, -1), messages.slice(1, -1));
+  assert.deepEqual(messages.at(-1)!.content, [{ type: "text", text: "steer" }]);
   assert.equal(h.context(messages), undefined);
   h.fire("agent_settled", { aborted: false });
   assert.equal(h.entries.at(-1)!.data.judgments[0].delivered, true);
@@ -894,7 +970,9 @@ test("a legacy late review reports only its known endpoint and is sent once afte
   for (let i = 0; i < 20; i++) h.call(true);
   h.fire("agent_settled", { aborted: false });
   h.start();
-  assert.equal(h.context(), undefined);
+  const interim = h.context();
+  assert.match(lastTextBlock(interim)!, /\[extension behavior feedback\]/);
+  assert.doesNotMatch(lastTextBlock(interim)!, /\[pi-behavior-fix｜历史纠偏｜评审快照\]/);
   h.fire("agent_settled", { aborted: false }); // A short discussion finishes before the review.
   complete({ stopReason: "stop", content: [{ type: "text", text: JSON.stringify({ score: 84, reason: "观察到违规", findings: [{ rule: "沟通", evidence: "缺少反馈", action: "报告事实" }] }) }] });
   await h.flush();
@@ -907,10 +985,14 @@ test("a legacy late review reports only its known endpoint and is sent once afte
   assert.match(historical, /\[pi-behavior-fix｜历史纠偏｜评审快照\]/);
   assert.match(historical, /原任务快照截至第 20 次实际操作；未记录具体工具证据范围/);
   assert.doesNotMatch(historical, /第 1–20 次|投递时本轮/);
-  assert.equal(h.context(), undefined);
+  const afterFirstDelivery = h.context();
+  assert.match(lastTextBlock(afterFirstDelivery)!, /\[extension behavior feedback\]/);
+  assert.doesNotMatch(lastTextBlock(afterFirstDelivery)!, /\[pi-behavior-fix｜历史纠偏｜评审快照\]/);
   h.fire("agent_settled", { aborted: false });
   h.start();
-  assert.equal(h.context(), undefined); // Persisted delivery prevents replay of an older finding.
+  const afterDelivery = h.context();
+  assert.ok(afterDelivery);
+  assert.doesNotMatch(lastTextBlock(afterDelivery)!, /\[pi-behavior-fix｜历史纠偏｜评审快照\]/); // Persisted delivery prevents replay of an older finding.
 });
 
 test("missing loaded global rules must not call a provider even if project system text exists", async () => {
