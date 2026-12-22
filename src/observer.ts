@@ -3,7 +3,8 @@ import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { observeBash, verificationResults, type BashEvidence } from "./bash-evidence.ts";
 import { verificationClaims } from "./reply-evidence.ts";
-import { addCheck, OPENING_MIN_OPERATIONS, PROGRESS_AFTER, type Checks, type Identity, type Report } from "./score.ts";
+import { PROGRESS_AFTER, ProgressTracker } from "./progress-gate.ts";
+import { addCheck, OPENING_MIN_OPERATIONS, type Checks, type Identity, type Report } from "./score.ts";
 
 type ToolStart = { toolCallId: string; toolName: string; args: unknown; parentToolCallId?: string };
 type ToolEnd = { toolCallId: string; toolName: string; isError: boolean; durationMs?: number; parentToolCallId?: string; result?: unknown };
@@ -37,8 +38,7 @@ export class Observer {
   private readonly toolTime: Timing = { count: 0, totalMs: 0, maxMs: 0 };
   private batch = 0;
   private order = 0;
-  private gap = 0;
-  private maxGap = 0;
+  readonly progress = new ProgressTracker();
   private sawVisible = false;
   private firstToolVisible?: boolean;
   private attempted = 0;
@@ -56,7 +56,7 @@ export class Observer {
   private verificationInvalidation?: Invalidation;
   private firstMutation?: FirstMutation;
   private lastStop?: string;
-  private previousProgress?: { hash: string; errors: number };
+  private previousProgress?: { hash: string; errors: number; operations: number };
   private finalClaimChecks: boolean[] = [];
 
   readonly identity: Identity;
@@ -72,6 +72,7 @@ export class Observer {
   }
 
   userMessage() {
+    this.progress.reset();
     this.previousProgress = undefined;
     this.finalClaimChecks = [];
   }
@@ -81,12 +82,12 @@ export class Observer {
     const visible = Boolean(text.trim());
     const continuing = message.content.some(c => c.type === "toolCall");
     this.finalClaimChecks = [];
-    if (continuing && this.gap >= PROGRESS_AFTER) addCheck(this.checks, "progress", visible);
+    if (continuing && this.progress.checkDue) addCheck(this.checks, "progress", visible);
     if (visible) {
       if (continuing) {
-        const current = { hash: digest(text.trim()), errors: this.errors + this.nested.errors };
+        const current = { hash: digest(text.trim()), errors: this.errors + this.nested.errors, operations: this.effectiveExecuted };
         // A retry after a failed operation or a new user message need not change its wording.
-        if (this.previousProgress && this.gap > 0 && current.errors === this.previousProgress.errors) {
+        if (this.previousProgress && current.operations > this.previousProgress.operations && current.errors === this.previousProgress.errors) {
           addCheck(this.checks, "progressText", current.hash !== this.previousProgress.hash);
         }
         this.previousProgress = current;
@@ -100,7 +101,7 @@ export class Observer {
           }
         }
       }
-      this.gap = 0;
+      this.progress.reset();
       this.sawVisible = true;
     }
     this.batch++;
@@ -154,6 +155,7 @@ export class Observer {
       if (parent) parent.hasExecutedChild = true;
     } else {
       this.executed++;
+      this.progress.recordTool();
       recordDuration(this.toolTime, event.durationMs);
       if (event.isError) this.errors++;
     }
@@ -162,7 +164,6 @@ export class Observer {
     if (countedOperation) {
       this.effectiveExecuted++;
       this.firstToolVisible ??= this.sawVisible;
-      this.maxGap = Math.max(this.maxGap, ++this.gap);
     }
     if (!info.builtin) return countedOperation ? info.operationSignature : undefined;
 
@@ -248,7 +249,7 @@ export class Observer {
       metrics: {
         attempted: this.attempted, executed: this.executed, notExecuted: this.notExecuted, errors: this.errors,
         nested: { ...this.nested }, effectiveExecuted: this.effectiveExecuted, firstMutation: this.firstMutation, verificationEvidence: { ...this.verificationEvidence },
-        maxGap: this.maxGap, visibleUpdates: this.visibleUpdates, durationMs: Date.now() - this.startTime, tokens: this.tokens,
+        maxGap: this.progress.maxGap, visibleUpdates: this.visibleUpdates, durationMs: Date.now() - this.startTime, tokens: this.tokens,
         modelReplyTime: { ...this.modelReplyTime }, toolTime: { ...this.toolTime }, progressAfter: PROGRESS_AFTER, textChecks: 1,
         outputTokens: this.outputTokens, inputTokens: this.inputTokens, cacheReadTokens: this.cacheReadTokens,
         cacheWriteTokens: this.cacheWriteTokens, knownMutations: this.knownMutations,

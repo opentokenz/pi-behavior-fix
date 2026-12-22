@@ -7,7 +7,6 @@ import { evaluate, formatJudgment, JudgeWindow, JUDGE_AFTER, JUDGE_MAX_REVIEWS, 
 import { JudgeConfigStore, validJudgeModel, validJudgeThinking } from "./judge-config.ts";
 import { DIRECTORY_RULE_FILE, DirectoryRuleStore, type DirectoryRuleSnapshot } from "./directory-rules.ts";
 import { Observer } from "./observer.ts";
-import { ProgressGate } from "./progress-gate.ts";
 import { formatSessionRules, readSessionRules, SESSION_RULE_ENTRY, SESSION_RULE_SECTION, SESSION_RULE_TEXT_LIMIT, validRuleText, type SessionRuleChange } from "./session-rules.ts";
 import { formatFeedback, formatReport, sameIdentity, REPORT_ENTRY, JUDGE_ENTRY, JUDGE_DELIVERY_ENTRY, SETTING_ENTRY, SECTION, WINDOW, type Identity, type Report } from "./score.ts";
 
@@ -40,7 +39,6 @@ type RunSession = {
   noticeConfirmed?: LiveCorrection[];
   errored: boolean;
   feedbackEnabled: boolean;
-  progress: ProgressGate;
 };
 
 export default function (pi: ExtensionAPI) {
@@ -241,7 +239,6 @@ export default function (pi: ExtensionAPI) {
     if (run) return;
     const verifyCommands = String(pi.getFlag("behavior-verify-commands") ?? "").split(",").map(command => command.trim()).filter(command => command && !/[\u0000-\u001f\u007f]/.test(command));
     const observer = new Observer(identity(ctx), ctx.cwd, new Set(pi.getAllTools().filter(t => t.sourceInfo.source === "builtin" && t.sourceInfo.path === `builtin:${t.name}`).map(t => t.name)), verifyCommands);
-    const progress = new ProgressGate();
     const judge = judgeSettings();
     run = {
       id: randomUUID(),
@@ -260,7 +257,6 @@ export default function (pi: ExtensionAPI) {
       judgments: [],
       errored: false,
       feedbackEnabled: feedbackEnabled(ctx),
-      progress,
     };
     const current = run;
     if (current.feedbackEnabled && current.judgeModel !== "off") {
@@ -299,20 +295,6 @@ export default function (pi: ExtensionAPI) {
       // Do not collect text that could repeat active or revoked manual rules for the evaluator.
       if (current.rulesRevision === undefined) current.judgeWindow?.assistant(message.content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n"));
     } else if (message.role === "user") current.observer.userMessage();
-    if (!current.feedbackEnabled) return;
-    if (message.role === "user") current.progress.userMessage();
-    if (message.role !== "assistant") return;
-    // Thinking, tool logs and extension messages are not visible progress.
-    current.progress.assistantMessage(message.content.some(block => block.type === "text" && block.text.trim()));
-  });
-
-  pi.on("tool_call", event => {
-    const current = run;
-    if (!current?.feedbackEnabled || event.parentToolCallId) return;
-    // Do not interrupt a fresh parallel batch before the model has seen a reminder.
-    if (current.progress.toolCall()) {
-      return { block: true, reason: `${REMINDER}: TOOL NOT EXECUTED; no changes or other effects from this call. ${current.progress.calls} tool calls without visible progress after a reminder. Give a short update in the user's language: confirmed findings, next step. Retry only the unexecuted calls, then continue authorized work without asking for approval.` };
-    }
   });
 
   pi.on("context_with_system", (event, ctx) => {
@@ -336,9 +318,10 @@ export default function (pi: ExtensionAPI) {
       if (role === "user" || role === "assistant") { index = -1; break; }
     }
     const feedback: string[] = [];
-    if (index >= 0 && current.progress.reminderDue) {
-      feedback.push(`[${REMINDER}] ${current.progress.calls} tool calls and ${current.progress.secondsSinceUpdate}s since the last visible progress (or task start). Give a brief factual update in the user's language now: confirmed findings, problems if any, and next step. Then continue authorized work. Do not ask for re-approval or stop solely for this reminder.`);
-      current.progress.reminderSent();
+    const progress = current.observer.progress;
+    if (index >= 0 && progress.reminderDue) {
+      feedback.push(`[${REMINDER}] ${progress.calls} top-level tool calls and ${progress.secondsSinceUpdate}s since the last visible progress (or task start). Give a brief factual update in the user's language now: confirmed findings, problems if any, and next step. Then continue authorized work. Do not ask for re-approval or stop solely for this reminder.`);
+      progress.reminderSent();
     }
     const ready = current.judgments.filter(review => review.rulesRevision === rules.revision && review.status === "ok" && !review.delivered).sort((a, b) => a.operations - b.operations);
     const liveCorrections: LiveCorrection[] = [];
@@ -531,7 +514,7 @@ export default function (pi: ExtensionAPI) {
           return;
         }
         pi.appendEntry(SETTING_ENTRY, action === "on");
-        ctx.ui.notify(action === "on" ? "评分反馈、实时进度提醒和外部评审已开启（下次用户消息生效；评审可独立关闭）" : "评分反馈、实时进度提醒、进度拦截及外部评审已关闭，继续记录确定性评分。", "info");
+        ctx.ui.notify(action === "on" ? "评分反馈、实时进度提醒和外部评审已开启（下次用户消息生效；评审可独立关闭）" : "评分反馈、实时进度提醒和外部评审已关闭，继续记录确定性评分。", "info");
         return;
       }
       if (action === "model") {

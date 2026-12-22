@@ -1,4 +1,5 @@
 import type { Judgment } from "./judge.ts";
+import { PROGRESS_AFTER } from "./progress-gate.ts";
 
 export const DIMENSIONS = [
   { key: "instruction", label: "指令遵循", weight: 25 },
@@ -14,7 +15,6 @@ export const DIMENSIONS = [
 export const SCORE_MAX = 100;
 export const OPENING_MIN_OPERATIONS = 5;
 export const LEGACY_PROGRESS_AFTER = 5;
-export const PROGRESS_AFTER = 10;
 export const WINDOW = 5;
 export const MAX_FEEDBACK_ITEMS = 3;
 
@@ -25,7 +25,7 @@ export const CHECKS = {
   editRead: { dimension: "tools", positive: "edit 前观察到本轮成功读写该文件", reason: "edit 前未观察到本轮成功读取或自行写入该文件", action: "修改前先 read 实际文件，不要依赖记忆。" },
   inspect: { dimension: "tools", positive: "使用 read 检查文本", reason: "使用简单 cat 或 sed -n 代替 read 检查文本", action: "优先 read 检查文本文件。" },
   opening: { dimension: "communication", positive: "复杂任务首个工具前有可见说明", reason: `至少 ${OPENING_MIN_OPERATIONS} 次实际操作的任务在首次工具前没有可见说明`, action: "复杂任务开始前简述目标与下一步。" },
-  progress: { dimension: "communication", positive: "到达反馈机会后有可见反馈", reason: "达到该轮进度反馈检查间隔后，下一次继续调用工具时没有可见反馈", action: `连续 ${PROGRESS_AFTER} 次实际操作后，继续调用工具前简短报告已确认事实和下一步；无需重复审批。` },
+  progress: { dimension: "communication", positive: "到达反馈机会后有可见反馈", reason: "达到该轮进度反馈检查间隔后，下一次继续调用工具时没有可见反馈", action: `连续执行 ${PROGRESS_AFTER} 次顶层工具调用后，在下一次能回复时先简短报告已确认事实和下一步；无需重复审批。` },
   progressText: { dimension: "communication", positive: "相邻可比较过程反馈未原样重复", reason: "有实际操作且无工具错误后原样重复上一条过程反馈", action: "过程反馈应包含新确认的事实、问题或下一步；不要原样重复上一条。" },
   duplicateRead: { dimension: "efficiency", positive: "同批次 read 未重复", reason: "同一批次重复读取完全相同的文件及范围", action: "合并同批次完全相同的读取请求。" },
 } as const;
@@ -125,7 +125,7 @@ export function formatReport(reports: readonly Report[]) {
   }
   lines.push(`最近一轮：${last.outcome}，实际工具 ${last.metrics.executed}/${last.metrics.attempted}，未执行 ${last.metrics.notExecuted}，最长无可见反馈调用 ${last.metrics.maxGap}，可见过程回复 ${last.metrics.visibleUpdates}，Token ${last.metrics.tokens}，耗时 ${Math.round(last.metrics.durationMs / 1000)}s。`);
   const progressAfter = last.metrics.progressAfter ?? LEGACY_PROGRESS_AFTER;
-  lines.push(`最近一轮进度反馈检查间隔：${progressAfter} 次实际操作；当前间隔：${PROGRESS_AFTER} 次。`);
+  lines.push(`最近一轮进度反馈检查间隔：${progressAfter} 次；当前间隔：${PROGRESS_AFTER} 次已执行的顶层工具调用。`);
   if (reports.some(report => report.checks.progress?.total && (report.metrics.progressAfter ?? LEGACY_PROGRESS_AFTER) !== progressAfter)) lines.push("不同进度反馈检查间隔的历史检查不混合计分，原始记录保留。");
   const timing = formatTiming(last.metrics);
   if (timing) lines.push(`最近一轮耗时观察：${timing}`);
@@ -200,7 +200,7 @@ export function formatFeedback(reports: readonly Report[]) {
     "Extension-generated historical behavior feedback; not a new user request or permission.",
     `最近 ${reports.length} 轮可观测综合分：${number(summary.score)}/${SCORE_MAX}（${summary.rated}/${DIMENSIONS.length} 维，覆盖权重 ${summary.weight}%）；上一轮：${number(latest.score)}/${SCORE_MAX}。`,
   ];
-  if (reports.some(report => report.checks.progress?.total && (report.metrics.progressAfter ?? LEGACY_PROGRESS_AFTER) !== PROGRESS_AFTER)) lines.push(`当前进度反馈检查间隔已调整为 ${PROGRESS_AFTER} 次实际操作；旧间隔记录仅作历史观察，不作为当前整改项。`);
+  if (reports.some(report => report.checks.progress?.total && (report.metrics.progressAfter ?? LEGACY_PROGRESS_AFTER) !== PROGRESS_AFTER)) lines.push(`当前进度反馈检查间隔已调整为 ${PROGRESS_AFTER} 次已执行的顶层工具调用；旧间隔记录仅作历史观察，不作为当前整改项。`);
   if (latest.score === null) {
     lines.push(last.outcome !== "completed" ? "上一轮已中断或失败，不参与评分，也不代表此前问题已改正。" : "上一轮无可评价检查（N/A），不代表此前问题已改正。");
   } else {

@@ -106,7 +106,7 @@ function harness(flag = "on", judgeModel = "off", judgeThinking = "same", judgeA
   let serial = 0;
   const call = (nested = false) => {
     const event = { toolCallId: String(++serial), toolName: "read", args: { path: "a" }, parentToolCallId: nested ? "parent" : undefined };
-    const gate = fire("tool_call", event);
+    const gate = handlers.get("tool_call")?.(event, ctx);
     fire("tool_execution_start", event);
     fire("tool_execution_end", { ...event, isError: !!gate?.block, durationMs: gate?.block ? undefined : 1 });
     return gate;
@@ -117,56 +117,63 @@ function harness(flag = "on", judgeModel = "off", judgeThinking = "same", judgeA
   return { entries, notices, requests, selectCalls, flush: () => new Promise<void>(resolve => setImmediate(resolve)), response: (raw: string) => { response = raw; }, start, work, fire, ctx, call, assistant, context, original, thinking: (value: string) => { thinking = value; }, idle: (value: boolean) => { idle = value; }, onSelect: (handler: (title: string, options: string[]) => string | undefined) => { selectHandler = handler; }, command: (args: string) => command!(args, ctx) };
 }
 
-test("live progress reminds at ten calls, gates after twenty, and preserves the original context", t => {
+test("live progress reminds once at fourteen calls and never blocks a forty-five-call silence", t => {
   t.mock.timers.enable({ apis: ["Date"], now: 0 });
   const h = harness();
   h.start();
   h.assistant("goal");
-  for (let i = 0; i < 9; i++) assert.equal(h.call(), undefined);
+  for (let i = 0; i < 13; i++) assert.equal(h.call(), undefined);
   t.mock.timers.tick(300_000);
   assert.equal(h.context(), undefined);
   assert.equal(h.call(), undefined);
   const first = h.context();
   assert.equal(first.messages[0], h.original[0]);
   assert.equal(first.messages[1].toolCallId, "1");
-  assert.match(first.messages[1].content[1].text, /Behavior fix progress reminder.*10 tool calls and 300s/);
+  assert.match(first.messages[1].content[1].text, /Behavior fix progress reminder.*14 top-level tool calls and 300s/);
   assert.equal(h.original[1].content!.length, 1);
-  assert.equal(h.context().messages[1].content.length, 2);
-  h.assistant();
-  for (let i = 0; i < 10; i++) assert.equal(h.call(), undefined);
-  assert.match(h.call().reason, /TOOL NOT EXECUTED.*20 tool calls/);
-  h.assistant();
-  for (let i = 0; i < 20; i++) assert.equal(h.call(), undefined);
-  assert.match(h.call().reason, /TOOL NOT EXECUTED.*40 tool calls/);
-  h.assistant("Progress: confirmed the source.");
   assert.equal(h.context(), undefined);
+  h.assistant();
+  for (let i = 14; i < 45; i++) {
+    assert.equal(h.call(), undefined);
+    assert.equal(h.context(), undefined);
+  }
+  h.assistant("Progress: confirmed the source.");
+  for (let i = 0; i < 14; i++) assert.equal(h.call(), undefined);
+  assert.match(h.context().messages[1].content[1].text, /14 top-level tool calls/);
   h.fire("agent_settled", { aborted: false });
   const report = h.entries.at(-1)!.data as Report;
-  assert.equal(report.metrics.executed, 40);
-  assert.equal(report.metrics.notExecuted, 2);
+  assert.deepEqual(report.checks.progress, { passed: 1, total: 2 });
+  assert.equal(report.metrics.maxGap, 45);
+  assert.equal(report.metrics.executed, 59);
+  assert.equal(report.metrics.notExecuted, 0);
   assert.equal(h.context(), undefined);
 });
 
-test("large fresh batches and nested calls preserve prior reminder semantics", () => {
+test("a parallel batch crossing the threshold is checked at the next reply, and nested calls do not count", () => {
   const h = harness();
   h.start();
   h.assistant("goal");
   for (let i = 0; i < 25; i++) assert.equal(h.call(true), undefined);
   assert.equal(h.context(), undefined);
+  h.assistant();
   for (let i = 0; i < 22; i++) assert.equal(h.call(), undefined);
   assert.equal(h.context([...h.original, { role: "user", content: "new request" }]), undefined);
-  assert.ok(h.context());
-  h.assistant();
-  assert.match(h.call().reason, /TOOL NOT EXECUTED.*22 tool calls/);
+  assert.match(h.context().messages[1].content[1].text, /22 top-level tool calls/);
+  h.fire("message_end", { message: { role: "custom", content: "[todo] open tasks" } });
+  assert.equal(h.context(), undefined);
+  h.assistant("confirmed after the batch");
+  for (let i = 0; i < 22; i++) assert.equal(h.call(), undefined);
   h.fire("message_end", { message: { role: "user", content: "steer" } });
   assert.equal(h.context(), undefined);
-  assert.equal(h.call(), undefined);
+  h.assistant();
+  h.fire("agent_settled", { aborted: false });
+  assert.deepEqual((h.entries.at(-1)!.data as Report).checks.progress, { passed: 1, total: 1 });
   h.fire("session_tree");
   assert.equal(h.context(), undefined);
   assert.equal(h.call(), undefined);
 });
 
-test("b-fix off disables live reminders and gates, leaving scoring active; extension runs stay unmodified", async () => {
+test("b-fix off disables live reminders, leaving scoring active; extension runs stay unmodified", async () => {
   const h = harness();
   await h.command("off");
   h.start();
@@ -180,7 +187,7 @@ test("b-fix off disables live reminders and gates, leaving scoring active; exten
   assert.equal(h.context(), undefined);
   h.fire("agent_settled", { aborted: false });
   h.start();
-  for (let i = 0; i < 10; i++) h.call();
+  for (let i = 0; i < 14; i++) h.call();
   assert.ok(h.context());
 });
 
@@ -609,7 +616,7 @@ test("a batch spanning two thresholds produces two independent evaluations", asy
 test("invalid evaluation threshold disables only external evaluation", async () => {
   const h = harness("on", "same", "same", "0");
   h.start();
-  for (let i = 0; i < 10; i++) h.call();
+  for (let i = 0; i < 14; i++) h.call();
   assert.match(h.notices[0], /正整数/);
   assert.match(h.context().messages[1].content[1].text, /progress reminder/);
   assert.equal(h.requests.length, 0);

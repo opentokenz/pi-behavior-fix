@@ -1,38 +1,35 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ProgressGate } from "../src/progress-gate.ts";
+import { ProgressTracker } from "../src/progress-gate.ts";
 
-test("progress gate reminds at ten, blocks after twenty, and opens the next recovery window", () => {
-  const gate = new ProgressGate();
-  for (let i = 0; i < 10; i++) assert.equal(gate.toolCall(), false);
-  assert.equal(gate.calls, 10);
-  assert.equal(gate.reminderDue, true);
-  gate.reminderSent();
-
-  for (let i = 0; i < 10; i++) assert.equal(gate.toolCall(), false);
-  assert.equal(gate.calls, 20);
-  assert.equal(gate.toolCall(), true);
-  assert.equal(gate.toolCall(), true); // Keep the rest of this parallel batch blocked.
-
-  gate.assistantMessage(false);
-  assert.equal(gate.calls, 20);
-  for (let i = 0; i < 20; i++) assert.equal(gate.toolCall(), false);
-  assert.equal(gate.calls, 40);
-  assert.equal(gate.toolCall(), true);
-
-  gate.assistantMessage(true);
-  assert.equal(gate.calls, 0);
-  assert.equal(gate.reminderDue, false);
+test("live reminder and scoring share the fourteenth call boundary", () => {
+  const progress = new ProgressTracker();
+  for (let i = 0; i < 13; i++) progress.recordTool();
+  assert.equal(progress.checkDue, false);
+  assert.equal(progress.reminderDue, false);
+  progress.recordTool();
+  assert.equal(progress.calls, 14);
+  assert.equal(progress.checkDue, true);
+  assert.equal(progress.reminderDue, true);
+  progress.reminderSent();
+  progress.recordTool();
+  assert.equal(progress.calls, 15);
+  assert.equal(progress.checkDue, true);
+  assert.equal(progress.reminderDue, false);
 });
 
-test("a user steer resets the gate and visible progress resets its elapsed timer", t => {
+test("a new user message or visible progress can reset reminder and timer without dropping run history", t => {
   t.mock.timers.enable({ apis: ["Date"], now: 0 });
-  const gate = new ProgressGate();
-  for (let i = 0; i < 10; i++) gate.toolCall();
+  const progress = new ProgressTracker();
+  for (let i = 0; i < 20; i++) progress.recordTool();
+  progress.reminderSent();
   t.mock.timers.tick(300_000);
-  assert.equal(gate.secondsSinceUpdate, 300);
-  gate.userMessage();
-  assert.equal(gate.calls, 0);
-  assert.equal(gate.reminderDue, false);
-  assert.equal(gate.secondsSinceUpdate, 0);
+  assert.equal(progress.secondsSinceUpdate, 300);
+  progress.reset();
+  assert.equal(progress.calls, 0);
+  assert.equal(progress.maxGap, 20);
+  assert.equal(progress.secondsSinceUpdate, 0);
+  assert.equal(progress.reminderDue, false);
+  for (let i = 0; i < 14; i++) progress.recordTool();
+  assert.equal(progress.reminderDue, true);
 });

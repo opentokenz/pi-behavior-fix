@@ -88,9 +88,10 @@ test("failed edit must be reread before retry even when oldText changes", () => 
 test("communication uses the next response opportunity, not arbitrary parallel-batch size", () => {
   const h = harness();
   h.assistant("goal");
-  for (let i = 0; i < 12; i++) h.tool("read", { path: String(i) });
+  for (let i = 0; i < 17; i++) h.tool("read", { path: String(i) });
+  assert.equal(h.finish().checks.progress, undefined);
   h.assistant("confirmed facts");
-  for (let i = 0; i < 9; i++) h.tool("read", { path: String(i) });
+  for (let i = 0; i < 13; i++) h.tool("read", { path: String(i) });
   h.assistant("");
   assert.deepEqual(h.finish().checks.progress, { passed: 1, total: 1 });
   h.tool("read", { path: "other" });
@@ -99,18 +100,18 @@ test("communication uses the next response opportunity, not arbitrary parallel-b
   const r = h.finish();
   assert.deepEqual(r.checks.opening, { passed: 1, total: 1 });
   assert.deepEqual(r.checks.progress, { passed: 1, total: 2 });
-  assert.equal(r.metrics.progressAfter, 10);
-  assert.equal(r.metrics.maxGap, 12);
+  assert.equal(r.metrics.progressAfter, 14);
+  assert.equal(r.metrics.maxGap, 17);
   assert.equal(r.metrics.visibleUpdates, 2);
 });
 
-test("old five-call progress reports do not trigger current corrections or mix with ten-call checks", () => {
+test("old ten-call progress reports do not trigger current corrections or mix with fourteen-call checks", () => {
   const h = harness();
   h.assistant("goal");
-  for (let i = 0; i < 10; i++) h.tool("read", { path: String(i) });
+  for (let i = 0; i < 14; i++) h.tool("read", { path: String(i) });
   h.assistant("progress");
   const now = h.finish();
-  const old = { ...now, metrics: { ...now.metrics, progressAfter: undefined }, checks: { ...now.checks, progress: { passed: 0, total: 1 } } };
+  const old = { ...now, metrics: { ...now.metrics, progressAfter: 10 }, checks: { ...now.checks, progress: { passed: 0, total: 1 } } };
   assert.deepEqual(aggregate([old]).checks.progress, { passed: 0, total: 1 });
   assert.deepEqual(aggregate([old, now]).checks.progress, { passed: 1, total: 1 });
   assert.doesNotMatch(formatFeedback([old])!, /下一次继续调用工具时没有可见反馈/);
@@ -315,7 +316,7 @@ test("actual codemode children count as evidence and are not double-counted", ()
   assert.deepEqual(r.metrics.nested, { attempted: 6, executed: 5, notExecuted: 1, errors: 0 });
   assert.equal(r.metrics.executed, 2);
   assert.equal(r.metrics.effectiveExecuted, 6);
-  assert.equal(r.metrics.maxGap, 6);
+  assert.equal(r.metrics.maxGap, 2);
   assert.equal(r.checks.progress, undefined);
   assert.deepEqual(r.checks.opening, { passed: 1, total: 1 });
   assert.deepEqual(r.checks.editRead, { passed: 1, total: 2 });
