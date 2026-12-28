@@ -8,6 +8,7 @@ import register from "../src/index.ts";
 import { DIRECTORY_RULE_FILE, directoryRuleId } from "../src/directory-rules.ts";
 import { SESSION_RULE_ENTRY, SESSION_RULE_SECTION } from "../src/session-rules.ts";
 import { JUDGE_ENTRY, REPORT_ENTRY, SECTION, SETTING_ENTRY, type Report } from "../src/score.ts";
+import { RuleRuntime, RUN_RECORD_ENTRY, type RunRecord } from "../src/rules.ts";
 
 const testRoots: string[] = [];
 after(() => { for (const root of testRoots) rmSync(root, { recursive: true, force: true }); });
@@ -36,7 +37,7 @@ function lastTextBlock(result: any) {
   return result?.messages.at(-1)?.content?.at(-1)?.text as string | undefined;
 }
 
-function harness(flag = "on", judgeModel = "off", judgeThinking = "same", judgeAfter = "20", directoryRulesTarget?: string, workspace = isolatedWorkspace(), legacyTarget?: string, judgeLimits: { maxReviews?: string; tokenBudget?: string } = {}) {
+function harness(flag = "on", judgeModel = "off", judgeThinking = "same", judgeAfter = "20", directoryRulesTarget?: string, workspace = isolatedWorkspace(), legacyTarget?: string, judgeLimits: { maxReviews?: string; tokenBudget?: string } = {}, extra: { flags?: Record<string, string | undefined>; prompt?: string; sessionId?: string } = {}) {
   const handlers = new Map<string, (args: any, ctx: any) => any>();
   const entries: { type: "custom"; customType: string; data: any }[] = [];
   const notices: string[] = [];
@@ -61,7 +62,7 @@ function harness(flag = "on", judgeModel = "off", judgeThinking = "same", judgeA
         return { result: async () => ({ stopReason: "stop", usage: { input: 120, output: 34, cacheRead: 5, cacheWrite: 0, totalTokens: 159 }, content: [{ type: "thinking", thinking: "hidden judge thinking" }, { type: "text", text: response }] }) };
       },
     },
-    sessionManager: { getBranch: () => entries },
+    sessionManager: { getBranch: () => entries, ...(extra.sessionId ? { getSessionId: () => extra.sessionId } : {}) },
     ui: {
       notify: (text: string) => notices.push(text),
       select: async (title: string, options: string[]) => {
@@ -75,12 +76,15 @@ function harness(flag = "on", judgeModel = "off", judgeThinking = "same", judgeA
   process.env.PI_CODING_AGENT_DIR = workspace.agentDir;
   try {
     register({
-      registerFlag: () => {}, getFlag: (name: string) => ({
-        "behavior-fix": flag, "behavior-judge-model": judgeModel, "behavior-judge-thinking": judgeThinking,
-        "behavior-judge-after": judgeAfter, "behavior-judge-max-reviews": judgeLimits.maxReviews ?? "10",
-        "behavior-judge-token-budget": judgeLimits.tokenBudget ?? "100000",
-        "behavior-judge-directory-rules": directoryRulesTarget, "behavior-judge-session-rules": legacyTarget,
-      } as Record<string, string | undefined>)[name], getThinkingLevel: () => thinking,
+      registerFlag: () => {}, getFlag: (name: string) => {
+        if (extra.flags && name in extra.flags) return extra.flags[name];
+        return ({
+          "behavior-fix": flag, "behavior-judge-model": judgeModel, "behavior-judge-thinking": judgeThinking,
+          "behavior-judge-after": judgeAfter, "behavior-judge-max-reviews": judgeLimits.maxReviews ?? "10",
+          "behavior-judge-token-budget": judgeLimits.tokenBudget ?? "100000",
+          "behavior-judge-directory-rules": directoryRulesTarget, "behavior-judge-session-rules": legacyTarget,
+        } as Record<string, string | undefined>)[name];
+      }, getThinkingLevel: () => thinking,
       getAllTools: () => ["edit", "bash"].map(name => ({ name, sourceInfo: { source: "builtin", path: `builtin:${name}` } })),
       on: (event: string, fn: any) => handlers.set(event, fn),
       appendEntry: (customType: string, data: any) => entries.push({ type: "custom", customType, data }),
@@ -91,10 +95,11 @@ function harness(flag = "on", judgeModel = "off", judgeThinking = "same", judgeA
     else process.env.PI_CODING_AGENT_DIR = priorAgentDir;
   }
   const fire = (event: string, data: any = {}) => handlers.get(event)!(data, ctx);
-  const start = (source = "interactive", messageType = "user") => {
+  const start = (source = "interactive", messageType = "user", prompt?: string) => {
     fire("input", { source });
     const sections: Record<string, string> = { [SECTION]: "stale", other: "keep" };
-    fire("before_agent_start", { messageType, systemPromptOptions: { sections, contextFiles: [
+    const effectivePrompt = prompt ?? extra.prompt;
+    fire("before_agent_start", { messageType, ...(effectivePrompt !== undefined ? { prompt: effectivePrompt } : {}), systemPromptOptions: { sections, contextFiles: [
       { path: join(getAgentDir(), "AGENTS.md"), content: "GLOBAL RULES: report confirmed progress." },
       { path: "/repo/AGENTS.md", content: "PRIVATE PROJECT RULES" },
     ] } });
@@ -1256,6 +1261,114 @@ test("a rule change cancels in-flight reviews and reviews only a fresh window af
   h.fire("agent_settled", { aborted: false });
   assert.deepEqual(h.entries.at(-1)!.data.judgments.map((r: any) => r.status), ["superseded", "ok"]);
 });
+
+test("observe mode records proposed rules without injection, blocking, or evaluator calls", async () => {
+  const h = harness("observe", "same", "same", "1", undefined, isolatedWorkspace(), undefined, {}, { prompt: "fix bug" });
+  h.start();
+  h.assistant("goal");
+  fireTool(h, "bash", { command: "npm test" });
+  fireTool(h, "edit", { path: "a" });
+  assert.equal(h.context(), undefined);
+  await h.flush();
+  assert.equal(h.requests.length, 0);
+  assert.equal(await h.fire("agent_before_settle", { outcome: "completed", entries: [] }), undefined);
+  h.fire("agent_settled", { aborted: false });
+  const record = h.entries.find(entry => entry.customType === RUN_RECORD_ENTRY)?.data as RunRecord;
+  assert.equal(record.mode, "observe");
+  assert.equal(record.injection.delivered, 0);
+  assert.equal(record.injection.bytes, 0);
+  assert.equal(record.rules.find(rule => rule.id === "verify-invalidated")!.proposed, 1);
+  assert.match(JSON.stringify(record), /npm test/);
+  assert.doesNotMatch(JSON.stringify(record), /fix bug/);
+  assert.equal(h.entries.at(-1)!.customType, REPORT_ENTRY);
+});
+
+test("observe mode appends no run record when no rule, review, or judge activity occurred", async () => {
+  const h = harness("observe", "same", "same", "1", undefined, isolatedWorkspace(), undefined, {}, { prompt: "hello" });
+  h.start();
+  h.assistant("hello");
+  await h.flush();
+  assert.equal(await h.fire("agent_before_settle", { outcome: "completed", entries: [] }), undefined);
+  h.fire("agent_settled", { aborted: false });
+  assert.equal(h.entries.some(entry => entry.customType === RUN_RECORD_ENTRY), false);
+  assert.equal(h.entries.at(-1)!.customType, REPORT_ENTRY);
+});
+
+test("verify-invalidated gate refuses once until the same validation passes and records the outcome", async () => {
+  const h = harness("on", "off", "same", "100", undefined, isolatedWorkspace(), undefined, {}, { prompt: "fix a" });
+  h.start();
+  h.assistant("goal");
+  fireTool(h, "bash", { command: "npm test" });
+  fireTool(h, "edit", { path: "a" });
+  assert.match(lastTextBlock(h.context()) ?? "", /此前已通过的验证/);
+
+  const blocked = await h.fire("agent_before_settle", { outcome: "completed", entries: [] });
+  assert.equal(blocked.continue, true);
+  assert.equal(blocked.entries.at(-1).type, "custom_message");
+  assert.equal(blocked.entries.at(-1).customType, "behavior-fix-gate");
+  assert.equal(blocked.entries.at(-1).display, false);
+  assert.match(blocked.entries.at(-1).content, /npm test/);
+  assert.equal(await h.fire("agent_before_settle", { outcome: "completed", entries: [] }), undefined);
+
+  fireTool(h, "bash", { command: "npm test" });
+  assert.equal(await h.fire("agent_before_settle", { outcome: "completed", entries: [] }), undefined);
+  h.fire("agent_settled", { aborted: false });
+  const record = h.entries.find(entry => entry.customType === RUN_RECORD_ENTRY)?.data as RunRecord;
+  assert.equal(record.gate.refusals, 1);
+  assert.equal(record.gate.blocked, true);
+  assert.equal(record.obligations.find(obligation => obligation.rule === "verify-invalidated")!.state, "resolved");
+  assert.match(JSON.stringify(record), /npm test/);
+  assert.doesNotMatch(JSON.stringify(record), /fix a/);
+  assert.equal(h.entries.at(-1)!.customType, REPORT_ENTRY);
+});
+
+test("behavior-gate off keeps deterministic reminders but never blocks finish", async () => {
+  const h = harness("on", "off", "same", "100", undefined, isolatedWorkspace(), undefined, {}, { flags: { "behavior-gate": "off" } });
+  h.start();
+  h.assistant("goal");
+  fireTool(h, "bash", { command: "npm test" });
+  fireTool(h, "edit", { path: "a" });
+  assert.match(lastTextBlock(h.context()) ?? "", /此前已通过的验证/);
+  assert.equal(await h.fire("agent_before_settle", { outcome: "completed", entries: [] }), undefined);
+  h.fire("agent_settled", { aborted: false });
+  const record = h.entries.find(entry => entry.customType === RUN_RECORD_ENTRY)?.data as RunRecord;
+  assert.equal(record.gate.enabled, false);
+  assert.equal(record.gate.refusals, 0);
+  assert.equal(record.rules.find(rule => rule.id === "verify-invalidated")!.delivered, 1);
+  assert.equal(h.entries.at(-1)!.customType, REPORT_ENTRY);
+});
+
+test("a behavior-ab seed deterministically shadows a rule in observe arm", async () => {
+  let seed: string | undefined;
+  for (let index = 0; index < 32; index++) {
+    const candidate = `ext-shadow-${index}`;
+    if (new RuleRuntime("on", { sessionId: "ab-session", abSeed: candidate }).armFor("verify-invalidated") === "observe") {
+      seed = candidate;
+      break;
+    }
+  }
+  assert.ok(seed);
+  const h = harness("on", "off", "same", "100", undefined, isolatedWorkspace(), undefined, {}, {
+    flags: { "behavior-ab": seed, "behavior-gate": "off" }, sessionId: "ab-session",
+  });
+  h.start();
+  h.assistant("goal");
+  fireTool(h, "bash", { command: "npm test" });
+  fireTool(h, "edit", { path: "a" });
+  assert.equal(h.context(), undefined);
+  h.fire("agent_settled", { aborted: false });
+  const record = h.entries.find(entry => entry.customType === RUN_RECORD_ENTRY)?.data as RunRecord;
+  assert.equal(record.ab?.arms["verify-invalidated"], "observe");
+  assert.equal(record.rules.find(rule => rule.id === "verify-invalidated")!.proposed, 1);
+  assert.equal(record.injection.delivered, 0);
+});
+
+let testToolSerial = 0;
+function fireTool(h: ReturnType<typeof harness>, name: string, args: unknown) {
+  const toolCallId = `new-${++testToolSerial}`;
+  h.fire("tool_execution_start", { toolCallId, toolName: name, args });
+  h.fire("tool_execution_end", { toolCallId, toolName: name, isError: false, durationMs: 1, result: { content: [] } });
+}
 
 test("ready and post-settlement reviews from a prior rules revision are not delivered", async () => {
   const h = harness("on", "same", "same", "1");

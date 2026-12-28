@@ -7,6 +7,7 @@ import { evaluate, formatJudgment, JudgeWindow, JUDGE_AFTER, JUDGE_MAX_REVIEWS, 
 import { JudgeConfigStore, validJudgeModel, validJudgeThinking } from "./judge-config.ts";
 import { DIRECTORY_RULE_FILE, DirectoryRuleStore, type DirectoryRuleSnapshot } from "./directory-rules.ts";
 import { Observer } from "./observer.ts";
+import { RuleRuntime, RUN_RECORD_ENTRY, formatRuleStatus, type BehaviorMode, type RunRecord } from "./rules.ts";
 import { formatSessionRules, readSessionRules, SESSION_RULE_ENTRY, SESSION_RULE_SECTION, SESSION_RULE_TEXT_LIMIT, validRuleText, type SessionRuleChange } from "./session-rules.ts";
 import { formatFeedback, formatReport, sameIdentity, REPORT_ENTRY, JUDGE_ENTRY, JUDGE_DELIVERY_ENTRY, SETTING_ENTRY, SECTION, WINDOW, type Identity, type Report } from "./score.ts";
 
@@ -30,6 +31,7 @@ type RunSession = {
   judgeThinking: string;
   judgeLaunched: number;
   judgeTokens: number;
+  judgeCostUsd: number;
   judgeSkippedBusy: number;
   judgeSkippedBudget: number;
   judgeQueued?: { ctx: ExtensionContext; input: JudgeInput };
@@ -41,10 +43,12 @@ type RunSession = {
   noticeConfirmed?: LiveCorrection[];
   errored: boolean;
   feedbackEnabled: boolean;
+  mode: BehaviorMode;
+  rules?: RuleRuntime;
 };
 
 export default function (pi: ExtensionAPI) {
-  pi.registerFlag("behavior-fix", { type: "string", default: "on", description: "Behavior fix history and live progress feedback: on or off (observation stays enabled)" });
+  pi.registerFlag("behavior-fix", { type: "string", default: "on", description: "Behavior harness: on, observe (record proposals only), or off (deterministic scoring only)" });
   pi.registerFlag("behavior-judge-model", { type: "string", default: "same", description: "External evaluator: same, off, or provider/model-id" });
   pi.registerFlag("behavior-judge-thinking", { type: "string", default: "same", description: "Evaluator thinking: same, off, minimal, low, medium, high, xhigh, max" });
   pi.registerFlag("behavior-judge-after", { type: "string", default: String(JUDGE_AFTER), description: "Actual operations per external evaluation (positive integer)" });
@@ -53,6 +57,9 @@ export default function (pi: ExtensionAPI) {
   pi.registerFlag("behavior-judge-session-rules", { type: "string", description: "Opt in to sharing legacy session rules with this exact evaluator provider/model-id (default: no sharing)" });
   pi.registerFlag("behavior-judge-directory-rules", { type: "string", description: "Opt in to sharing approved directory rules with this exact evaluator provider/model-id (default: no sharing)" });
   pi.registerFlag("behavior-verify-commands", { type: "string", default: "", description: "Comma-separated literal command prefixes treated as project verification commands (optional)" });
+  pi.registerFlag("behavior-gate", { type: "string", default: "on", description: "Finish gate for explicit invalidated verification: on or off" });
+  pi.registerFlag("behavior-gate-max", { type: "string", default: "2", description: "Maximum finish gate refusals per user run (positive integer)" });
+  pi.registerFlag("behavior-ab", { type: "string", default: "", description: "Opt-in A/B seed: rules use active or observe arm by session hash" });
   const directoryStore = new DirectoryRuleStore(getAgentDir());
   const judgeConfigStore = new JudgeConfigStore(getAgentDir());
   let directoryState: { cwd: string; snapshot: DirectoryRuleSnapshot; notice?: string } | undefined;
@@ -135,6 +142,7 @@ export default function (pi: ExtensionAPI) {
     void evaluate(ctx, pi.getThinkingLevel(), current.judgeModel, current.judgeThinking, current.globalRules, input, current.controller.signal, manualRules).then(result => {
       current.pending--;
       current.judgeTokens += result.usage?.totalTokens ?? 0;
+      if (typeof result.costUsd === "number") current.judgeCostUsd += result.costUsd;
       if (!current.pending) backgroundRuns.delete(current);
       if (current.abandoned) return;
       const review: Judgment = rules.revision === sessionRules(ctx).revision
@@ -210,10 +218,31 @@ export default function (pi: ExtensionAPI) {
     }).slice(-WINDOW);
   }
 
-  function feedbackEnabled(ctx: ExtensionContext) {
+  function behaviorMode(ctx: ExtensionContext): BehaviorMode {
     const setting = ctx.sessionManager.getBranch().filter(e => e.type === "custom" && e.customType === SETTING_ENTRY).at(-1);
-    if (setting?.type === "custom" && typeof setting.data === "boolean") return setting.data;
-    return pi.getFlag("behavior-fix") !== "off";
+    if (setting?.type === "custom" && typeof setting.data === "boolean") return setting.data ? "on" : "off";
+    const flag = pi.getFlag("behavior-fix");
+    if (flag === "off") return "off";
+    if (flag === "observe") return "observe";
+    return "on";
+  }
+
+  function feedbackEnabled(ctx: ExtensionContext) {
+    return behaviorMode(ctx) === "on";
+  }
+
+  function gateSettings() {
+    const enabled = String(pi.getFlag("behavior-gate") ?? "on").trim().toLowerCase() !== "off";
+    const raw = Number(pi.getFlag("behavior-gate-max") ?? 2);
+    return { enabled, max: Number.isSafeInteger(raw) && raw >= 1 ? raw : 2 };
+  }
+
+  function sessionIdentity(ctx: ExtensionContext, fallback: string) {
+    try {
+      const id = (ctx.sessionManager as { getSessionId?: () => string }).getSessionId?.();
+      if (typeof id === "string" && id) return id;
+    } catch { /* test/session managers may not expose an id */ }
+    return fallback;
   }
 
   function judgeSettings() {
@@ -242,14 +271,25 @@ export default function (pi: ExtensionAPI) {
     const verifyCommands = String(pi.getFlag("behavior-verify-commands") ?? "").split(",").map(command => command.trim()).filter(command => command && !/[\u0000-\u001f\u007f]/.test(command));
     const observer = new Observer(identity(ctx), ctx.cwd, new Set(pi.getAllTools().filter(t => t.sourceInfo.source === "builtin" && t.sourceInfo.path === `builtin:${t.name}`).map(t => t.name)), verifyCommands);
     const judge = judgeSettings();
+    const id = randomUUID();
+    const mode = behaviorMode(ctx);
+    const gate = gateSettings();
+    const rules = mode === "off" ? undefined : new RuleRuntime(mode, {
+      sessionId: sessionIdentity(ctx, id),
+      abSeed: String(pi.getFlag("behavior-ab") ?? "").trim(),
+      gateEnabled: gate.enabled,
+      gateMax: gate.max,
+    });
+    const prompt = "prompt" in event && typeof event.prompt === "string" ? event.prompt : "";
     run = {
-      id: randomUUID(),
+      id,
       controller: new AbortController(),
       pending: 0,
       abandoned: false,
       observer,
       judgeLaunched: 0,
       judgeTokens: 0,
+      judgeCostUsd: 0,
       judgeSkippedBusy: 0,
       judgeSkippedBudget: 0,
       judgeModel: judge.model,
@@ -258,7 +298,9 @@ export default function (pi: ExtensionAPI) {
       globalRules: "",
       judgments: [],
       errored: false,
-      feedbackEnabled: feedbackEnabled(ctx),
+      feedbackEnabled: mode === "on",
+      mode,
+      ...(rules ? { rules } : {}),
     };
     const current = run;
     if (current.feedbackEnabled && current.judgeModel !== "off") {
@@ -300,7 +342,11 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("context_with_system", (event, ctx) => {
     const current = run;
-    if (!current?.feedbackEnabled) return;
+    if (!current || current.mode === "off") return;
+    if (current.mode === "observe") {
+      current.rules?.prepareContext();
+      return;
+    }
     current.noticeCandidates = undefined;
     current.noticeConfirmed = undefined;
     const rules = refreshDirectory(ctx);
@@ -325,6 +371,9 @@ export default function (pi: ExtensionAPI) {
       feedback.push(`[${REMINDER}] ${progress.calls} top-level tool calls and ${progress.secondsSinceUpdate}s since the last visible progress (or task start). Give a brief factual update in the user's language now: confirmed findings, problems if any, and next step. Then continue authorized work. Do not ask for re-approval or stop solely for this reminder.`);
       progress.reminderSent();
     }
+    const hasInjectionTarget = index >= 0 || messages.at(-1)?.role === "user";
+    const ruleInjections = hasInjectionTarget ? current.rules?.prepareContext() ?? [] : [];
+    for (const injection of ruleInjections) feedback.push(injection.text);
     const ready = current.judgments.filter(review => review.rulesRevision === rules.revision && review.status === "ok" && !review.delivered).sort((a, b) => a.operations - b.operations);
     const liveCorrections: LiveCorrection[] = [];
     const observedOperations = current.observer.actualOperations;
@@ -403,6 +452,7 @@ export default function (pi: ExtensionAPI) {
     if (!current) return;
     const before = current.observer.actualOperations;
     const signature = current.observer.toolEnd(event);
+    current.rules?.observe(current.observer.takeSignals());
     if (current.observer.actualOperations === before || !current.judgeWindow) return;
     current.judgeWindow.tool(event.toolName, event.isError, current.observer.judgeChecks(), signature);
     // Launch at the threshold, without making the tool or main agent wait.
@@ -423,7 +473,23 @@ export default function (pi: ExtensionAPI) {
     launchJudge(current, ctx, input);
   });
 
-  pi.on("agent_before_settle", event => { if (run) run.errored = event.outcome === "error"; });
+  pi.on("agent_before_settle", async (event, ctx) => {
+    const current = run;
+    if (!current) return;
+    current.errored = event.outcome === "error";
+    current.rules?.observe(current.observer.takeSignals());
+    if (current.mode !== "on" || event.outcome !== "completed") return;
+    const gate = current.rules?.beforeSettle(event.outcome);
+    if (gate?.block && gate.message) {
+      return {
+        entries: [
+          ...(event.entries ?? []),
+          { type: "custom_message" as const, customType: "behavior-fix-gate", content: gate.message, display: false },
+        ],
+        continue: true,
+      };
+    }
+  });
   pi.on("agent_settled", (event) => {
     const current = run;
     if (!current) return;
@@ -443,6 +509,12 @@ export default function (pi: ExtensionAPI) {
         skippedBusy: current.judgeSkippedBusy,
         skippedBudget: current.judgeSkippedBudget,
       };
+    }
+    if (current.mode !== "off" && current.rules) {
+      current.rules.observe(current.observer.takeSignals());
+      if (current.rules.hasActivity() || current.judgeLaunched > 0) pi.appendEntry(RUN_RECORD_ENTRY, current.rules.serialize({
+        ...(current.mode === "on" ? { judge: { calls: current.judgeLaunched, tokens: current.judgeTokens, ...(current.judgeCostUsd > 0 ? { costUsd: current.judgeCostUsd } : {}) } } : {}),
+      }));
     }
     pi.appendEntry(REPORT_ENTRY, report);
     run = undefined;
@@ -618,7 +690,16 @@ export default function (pi: ExtensionAPI) {
         return;
       }
       const review = judgeSettings();
-      ctx.ui.notify(`反馈：${feedbackEnabled(ctx) ? "on" : "off"}\n外部评审：${review.model}（thinking：${review.thinking}）\n${formatReport(history(ctx))}`, "info");
+      const mode = behaviorMode(ctx);
+      let lastRecord: RunRecord | undefined;
+      for (const entry of [...ctx.sessionManager.getBranch()].reverse()) {
+        if (entry.type === "custom" && entry.customType === RUN_RECORD_ENTRY) {
+          const data = entry.data as RunRecord | undefined;
+          if (data?.version === 1 && Array.isArray(data.rules)) lastRecord = data;
+          break;
+        }
+      }
+      ctx.ui.notify(`行为模式：${mode}\n反馈：${mode === "on" ? "on" : "off"}\n外部评审：${review.model}（thinking：${review.thinking}）\n${formatRuleStatus(lastRecord)}\n${formatReport(history(ctx))}`, "info");
     },
   });
 }

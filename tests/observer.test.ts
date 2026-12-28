@@ -88,6 +88,18 @@ test("failed edit must be reread before retry even when oldText changes", () => 
   assert.deepEqual(h.finish().checks.retry, { passed: 1, total: 2 });
 });
 
+test("edit-mismatch rule signals require an explicit match or parameter failure", () => {
+  const h = harness();
+  h.assistant("goal");
+  h.tool("edit", { path: "a", oldText: "a", newText: "b" }, false, true, undefined, "Could not edit file: a. Error code: EACCES.");
+  assert.equal(h.o.takeSignals().filter(signal => signal.type === "edit-mismatch").length, 0);
+  h.tool("edit", { path: "a", oldText: "a", newText: "b" }, false, true, undefined, "Could not find the exact text in a. The old text must match exactly.");
+  h.tool("edit", { path: "a", oldText: "a", newText: "b" }, false, true, undefined, "Found 2 occurrences of the text in a. The text must be unique.");
+  h.tool("edit", { path: "a", oldText: "", newText: "b" }, false, true, undefined, "oldText must not be empty in a.");
+  h.tool("edit", { path: "a", oldText: "a", newText: "b" }, false, true, undefined, "Edit tool input is invalid. edits must contain at least one replacement.");
+  assert.equal(h.o.takeSignals().filter(signal => signal.type === "edit-mismatch").length, 4);
+});
+
 test("communication uses the next response opportunity, not arbitrary parallel-batch size", () => {
   const h = harness();
   h.assistant("goal");

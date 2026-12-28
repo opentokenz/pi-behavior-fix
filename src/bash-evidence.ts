@@ -68,7 +68,7 @@ function statements(command: string, andChain = false): string[] | undefined {
 
 const tempLog = String.raw`(?:/(?:private/)?tmp/[A-Za-z0-9_./-]+\.log|/dev/null)`;
 const redirect = new RegExp(String.raw`\s+>\s*${tempLog}(?:\s+2>&1)?$`);
-const verify = /^(?:npm\s+(?:run\s+)?(?:test|typecheck|lint|build)(?::[\w-]+)?|(?:pnpm|yarn|bun)\s+(?:run\s+)?(?:test|typecheck|lint|build)(?::[\w-]+)?|deno\s+(?:test|check|lint)|node\s+--test|cargo\s+(?:test|check|clippy|build)|go\s+test|(?:python3?\s+-m\s+)?(?:pytest|unittest)|uv\s+run\s+pytest|tsc\s+--noEmit|npx\s+tsc\s+(?:--noEmit|(?:-p|--project)\s+\S+\s+--noEmit)|(?:\.\/)?(?:gradlew|mvnw)\s+(?:test|check)|mvn\s+test|dotnet\s+test|make\s+(?:test|check)|git\s+diff\s+--check|(?:bash\s+)?(?:\.\/)?scripts\/(?:[\w-]+-(?:probe|check|test)|test|check|lint|verify|probe)\.sh)(?:\s|$)/;
+const verify = /^(?:npm(?:\s+--prefix(?:=|\s+)[^\s]+)?\s+(?:run\s+)?(?:test|typecheck|lint|build)(?::[\w-]+)?(?:\s+--prefix(?:=|\s+)[^\s]+)?|(?:pnpm|yarn|bun)\s+(?:run\s+)?(?:test|typecheck|lint|build)(?::[\w-]+)?|deno\s+(?:test|check|lint)|node\s+--test|cargo\s+(?:test|check|clippy|build)|go\s+test|(?:python3?\s+-m\s+)?(?:pytest|unittest)|uv\s+run\s+pytest|tsc\s+--noEmit|npx\s+tsc\s+(?:--noEmit|(?:-p|--project)\s+\S+\s+--noEmit)|(?:\.\/)?(?:gradlew|mvnw)\s+(?:test|check)|mvn\s+test|dotnet\s+test|make\s+(?:test|check)|git\s+diff\s+--check|(?:bash\s+)?(?:\.\/)?scripts\/(?:[\w-]+-(?:probe|check|test)|test|check|lint|verify|probe)\.sh)(?:\s|$)/;
 function validationCommand(line: string, verifyCommands: readonly string[] = []) {
   const command = line.replace(redirect, "").trim();
   if (/[|&;<>`$\n]/.test(command)) return undefined;
@@ -120,7 +120,7 @@ function reportedVerification(command: string, verifyCommands: readonly string[]
     }
     return undefined;
   }
-  return steps.some(step => step.command) ? { steps } : undefined;
+  return steps.length ? { steps } : undefined;
 }
 
 // A single known verifier followed by $? capture, read-only output, and an
@@ -157,13 +157,25 @@ function verificationChain(command: string, verifyCommands: readonly string[] = 
   return commands.every(Boolean) ? commands.join(" && ") : undefined;
 }
 
+// A leading directory change makes the repository of the verification command
+// explicit. Keep the full command so it can only be cleared by rerunning the same check.
+function chainedVerification(command: string, verifyCommands: readonly string[] = []) {
+  const trimmed = command.trim();
+  const match = /^cd\s+(?:"([^"\n]+)"|'([^'\n]+)'|([^\s;&|<>`$()]+))\s*&&\s*([^\n]+)$/.exec(trimmed);
+  if (!match) return undefined;
+  const rest = match[4]!.trim();
+  const validated = validationCommand(rest, verifyCommands) ?? verificationChain(rest, verifyCommands);
+  return validated ? trimmed : undefined;
+}
+
 export function observeBash(command: string, verifyCommands: readonly string[] = []): BashEvidence {
   const parts = statements(command);
-  const direct = validationCommand(command, verifyCommands) ?? propagatedVerification(parts, verifyCommands) ?? verificationChain(command, verifyCommands);
+  const direct = validationCommand(command, verifyCommands) ?? propagatedVerification(parts, verifyCommands) ?? verificationChain(command, verifyCommands) ?? chainedVerification(command, verifyCommands);
+  const verification = direct ? { direct } : reportedSingleVerification(parts, verifyCommands) ?? reportedVerification(command, verifyCommands);
   return {
     inspection: !!parts?.some(part => isInspection(part.replace(/\s+\|\|\s+true$/, ""))),
     onlyInspection: !!parts?.length && parts.every(readOnly),
-    verification: direct ? { direct } : reportedSingleVerification(parts, verifyCommands) ?? reportedVerification(command, verifyCommands),
+    verification: verification ?? (/^cargo\s+fmt(?:\s+--all)?$/.test(command.trim()) ? { steps: [{ prefix: "" }] } : undefined),
   };
 }
 

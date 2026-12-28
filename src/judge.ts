@@ -26,6 +26,7 @@ export type Judgment = {
   durationMs: number;
   delivered?: boolean;
   usage?: { input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens: number };
+  costUsd?: number;
   score?: number | null;
   reason?: string;
   findings?: Finding[];
@@ -133,8 +134,9 @@ export async function evaluate(
   const separator = modelSetting.indexOf("/");
   let identity = { provider: "unknown", model: modelSetting, thinking };
   let usage: Judgment["usage"];
+  let costUsd: number | undefined;
   const result = (status: Judgment["status"], detail?: Pick<Judgment, "score" | "reason" | "findings">): Judgment =>
-    ({ identity, operations: input.totalOperations, status, durationMs: Date.now() - start, ...(usage ? { usage } : {}), ...detail });
+    ({ identity, operations: input.totalOperations, status, durationMs: Date.now() - start, ...(usage ? { usage } : {}), ...(costUsd !== undefined ? { costUsd } : {}), ...detail });
   if (modelSetting !== "same" && separator < 1) return result("invalid_config");
   const mainSignal = ctx.signal;
   const cancelled = () => mainSignal?.aborted || backgroundSignal?.aborted;
@@ -171,6 +173,8 @@ export async function evaluate(
     if (response.usage) {
       const { input, output, cacheRead, cacheWrite, totalTokens } = response.usage;
       usage = { input, output, cacheRead, cacheWrite, totalTokens };
+      const rawCost = (response.usage as { cost?: { total?: unknown } }).cost?.total;
+      if (typeof rawCost === "number" && Number.isFinite(rawCost)) costUsd = rawCost;
     }
     if (signal.aborted) return result(cancelled() ? "error" : "timeout");
     if (response.stopReason !== "stop") return result("error");
