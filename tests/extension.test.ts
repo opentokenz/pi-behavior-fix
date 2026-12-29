@@ -241,23 +241,24 @@ test("a clean scored run sends no historical feedback but remains in status", as
   assert.match(h.notices.at(-1)!, /综合分 100\.0 \/ 100/);
 });
 
-test("consecutive context requests keep system bytes stable and append feedback to the final message", () => {
+test("consecutive context requests keep system bytes stable and deliver historical feedback once", () => {
   const h = harness();
   h.start(); h.work();
   h.fire("agent_settled", { aborted: false });
   h.start();
+
+  // A request without an injection target must not consume the pending feedback.
+  assert.equal(h.context([{ role: "system", content: "base", timestamp: 0 }]), undefined);
 
   const userMessages = h.userRequest();
   const first = h.context(userMessages);
   assert.equal(first.messages.at(-1).role, "user");
   assert.match(lastTextBlock(first)!, /^\n\n\[extension behavior feedback\]/);
   assert.equal(userMessages[1].content.length, 1);
+  assert.equal(JSON.stringify(first.messages[0]), JSON.stringify(userMessages[0]));
 
   const toolMessages = [userMessages[0], { role: "toolResult", toolCallId: "next", content: [{ type: "text", text: "tool output" }] }];
-  const second = h.context(toolMessages);
-  assert.equal(JSON.stringify(second.messages[0]), JSON.stringify(first.messages[0]));
-  assert.equal(second.messages.at(-1).role, "toolResult");
-  assert.match(lastTextBlock(second)!, /^\n\n\[extension behavior feedback\]/);
+  assert.equal(h.context(toolMessages), undefined);
   assert.equal(toolMessages[1].content.length, 1);
 });
 
@@ -274,7 +275,7 @@ test("four user rounds with tool requests keep the serialized system prompt byte
     const toolMessages = [userMessages[0], { role: "toolResult", toolCallId: `round-${turn}`, content: [{ type: "text", text: "tool output" }] }];
     const toolRequest = h.context(toolMessages);
     serializedSystems.push(JSON.stringify(toolRequest?.messages[0] ?? toolMessages[0]));
-    if (turn > 0) assert.match(lastTextBlock(toolRequest)!, /^\n\n\[extension behavior feedback\]/);
+    assert.equal(toolRequest, undefined); // Historical feedback is consumed by the first request of the round.
     h.work(); // Each user round includes a completed tool call and settled report.
   }
   assert.equal(serializedSystems.length, 8);
@@ -517,8 +518,8 @@ test("TUI shows a fresh correction only when present in the request and the main
   beforeRequest(feedback);
   modelStarts();
   assert.equal(h.notices.length, 1);
-  assert.match(h.notices[0]!, /第 1–2 次实际操作。投递时本轮已完成 5 次实际操作/);
-  assert.match(h.notices[0]!, /报告新发现并继续/);
+  assert.match(h.notices[0]!, /第 1–2 次实际操作后没有向用户汇报进度，请及时汇报进度/);
+  assert.doesNotMatch(h.notices[0]!, /规则：|请模型：/);
   beforeRequest(feedback);
   modelStarts();
   assert.equal(h.notices.length, 1);
@@ -528,7 +529,7 @@ test("TUI shows a fresh correction only when present in the request and the main
 test("a TUI correction safely clips judge text and a display failure is neither propagated nor retried", async () => {
   const h = harness("on", "same", "same", "1");
   const terminalText = "\u001b]0;renamed\u0007\u001b[31m证据\u001b[0m\r\n\u202e" + "长".repeat(125);
-  h.response(JSON.stringify({ score: 78, reason: "仅报告理由", findings: [{ rule: "进度\n要求", evidence: terminalText, action: "核对\u0007并\u2028继续" }] }));
+  h.response(JSON.stringify({ score: 78, reason: "仅报告理由", findings: [{ rule: "输出\n要求", evidence: terminalText, action: "核对\u0007并\u2028继续" }] }));
   let attempted = 0;
   h.ctx.ui.notify = (message: string) => {
     attempted++; h.notices.push(message); throw Error("UI display failed");
@@ -542,7 +543,7 @@ test("a TUI correction safely clips judge text and a display failure is neither 
   h.fire("message_start", accepted);
   assert.equal(attempted, 1);
   const visible = h.notices[0];
-  assert.match(visible, /规则：进度 要求；证据：证据 长+…；请模型：核对 并 继续/);
+  assert.match(visible, /规则：输出 要求；证据：证据 长+…；请模型：核对 并 继续/);
   assert.doesNotMatch(visible, /renamed|\u001b|\u0007|\u202e|78\/100|仅报告理由/);
   assert.match(outgoing, /\u001b/); // Nothing rewrote the model-facing request.
 });
@@ -1087,13 +1088,12 @@ test("twentieth operation starts the evaluator even when a user steer is followe
   assert.match(historical, /证据：缺少反馈；参考做法：及时报告/);
   assert.match(historical, /仅在本轮涉及相同行为时参考，不重新执行原任务。如已修正，不要重复操作/);
   assert.doesNotMatch(historical, /投递时本轮|84\/100|已观察到违规/);
+  assert.match(historical, /\[历史行为纠偏\]/);
   const beforeHistory = h.notices.length;
   h.fire("before_provider_request", { payload: { messages: [{ role: "system", content: historical }] } });
   h.fire("message_start", { message: { role: "assistant", stopReason: "stop" } });
   assert.equal(h.notices.length, beforeHistory);
-  const afterDelivery = lastTextBlock(h.context())!;
-  assert.match(afterDelivery, /\[历史行为纠偏\]/);
-  assert.doesNotMatch(afterDelivery, /\[pi-behavior-fix｜历史纠偏｜评审快照\]/);
+  assert.equal(h.context(), undefined); // Both pending feedback and the late review are delivered once.
 });
 
 test("a ready evaluator is injected after steering without adding a fake user or tool message", async () => {
@@ -1164,11 +1164,11 @@ test("a legacy late review reports only its known endpoint and is sent once afte
   assert.match(historical, /\[pi-behavior-fix｜历史纠偏｜评审快照\]/);
   assert.match(historical, /原任务快照截至第 20 次实际操作；未记录具体工具证据范围/);
   assert.doesNotMatch(historical, /第 1–20 次|投递时本轮/);
-  const afterFirstDelivery = lastTextBlock(h.context())!;
-  assert.doesNotMatch(afterFirstDelivery, /\[pi-behavior-fix｜历史纠偏｜评审快照\]/);
+  assert.equal(h.context(), undefined); // Pending feedback and the late review are delivered once per run.
   h.fire("agent_settled", { aborted: false });
   h.start();
-  const afterDelivery = lastTextBlock(h.context())!;
+  const afterDelivery = lastTextBlock(h.context());
+  assert.ok(afterDelivery);
   assert.doesNotMatch(afterDelivery, /\[pi-behavior-fix｜历史纠偏｜评审快照\]/); // Persisted delivery prevents replay of an older finding.
 });
 
@@ -1194,8 +1194,12 @@ test("directory rules can be added and revoked while busy without mutating the t
   assert.match(h.notices.at(-1)!, /没有已确认的目录规则/);
   await h.command("add Keep CAPITALS & avoid </behavior_fix_session_rules>.");
   const [entry] = readDirectoryRules(h.ctx.cwd).rules;
-  assert.equal(h.entries.length, 0);
+  assert.equal(h.entries.filter(entry => entry.customType === SESSION_RULE_ENTRY).length, 0);
   assert.match(entry.id, /^r-[a-f0-9]{16}$/);
+  // A rule confirmed mid-run applies to the next user task, keeping the current system prompt stable.
+  assert.equal(h.context(messages), undefined);
+  h.fire("agent_settled", { aborted: false });
+  h.start();
   const result = h.context(messages);
   assert.equal(result.messages.length, messages.length);
   assert.equal(result.messages[0].content, head.content);
@@ -1219,7 +1223,9 @@ test("directory rules can be added and revoked while busy without mutating the t
   assert.deepEqual(readDirectoryRules(h.ctx.cwd).rules, [entry]);
   await h.command(`remove ${entry.id}`);
   assert.deepEqual(readDirectoryRules(h.ctx.cwd).rules, []);
-  assert.equal(h.entries.length, 0);
+  assert.equal(h.context(messages).messages[0].sections[SESSION_RULE_SECTION], ruleSection);
+  h.fire("agent_settled", { aborted: false });
+  h.start();
   assert.equal(h.context(messages), undefined);
   assert.equal(h.requests.length, 0);
 });
@@ -1233,8 +1239,16 @@ test("directory rules are shared across Pi sessions and branches only in the sam
   b.start();
   elsewhere.start();
   await a.command("add Shared directory rule");
+  assert.equal(a.context(), undefined);
+  assert.equal(b.context(), undefined);
+  a.fire("session_tree");
+  a.start();
   assert.match(a.context().messages[0].sections[SESSION_RULE_SECTION], /Shared directory rule/);
+  b.fire("agent_settled", { aborted: false });
+  b.start();
   assert.match(b.context().messages[0].sections[SESSION_RULE_SECTION], /Shared directory rule/);
+  elsewhere.fire("agent_settled", { aborted: false });
+  elsewhere.start();
   assert.equal(elsewhere.context(), undefined);
 
   a.fire("session_tree");
@@ -1244,7 +1258,13 @@ test("directory rules are shared across Pi sessions and branches only in the sam
   newSession.start();
   assert.match(newSession.context().messages[0].sections[SESSION_RULE_SECTION], /Shared directory rule/);
   await b.command(`remove ${readDirectoryRules(workspace.cwd).rules[0].id}`);
+  assert.match(a.context().messages[0].sections[SESSION_RULE_SECTION], /Shared directory rule/);
+  assert.match(newSession.context().messages[0].sections[SESSION_RULE_SECTION], /Shared directory rule/);
+  a.fire("session_tree");
+  a.start();
   assert.equal(a.context(), undefined);
+  newSession.fire("agent_settled", { aborted: false });
+  newSession.start();
   assert.equal(newSession.context(), undefined);
 });
 
@@ -1301,6 +1321,13 @@ test("hand edits require explicit reload; approved changes apply to other open s
   await h.command("add Must not overwrite a manually edited file");
   assert.match(h.notices.at(-1)!, /尚未确认的修改/);
   await h.command("reload");
+  // Reload updates the next user task; current runs keep their start-of-run snapshot.
+  assert.equal(h.context(), undefined);
+  assert.equal(peer.context(), undefined);
+  h.fire("agent_settled", { aborted: false });
+  h.start();
+  peer.fire("agent_settled", { aborted: false });
+  peer.start();
   assert.match(h.context().messages[0].sections[SESSION_RULE_SECTION], /Unapproved copied rule/);
   assert.match(peer.context().messages[0].sections[SESSION_RULE_SECTION], /Unapproved copied rule/);
   editDirectoryRules(workspace.cwd, ["Edited manually"]);
@@ -1309,9 +1336,18 @@ test("hand edits require explicit reload; approved changes apply to other open s
   fresh.start();
   assert.equal(fresh.context(), undefined);
   await h.command("reload");
+  assert.match(peer.context().messages[0].sections[SESSION_RULE_SECTION], /Unapproved copied rule/);
+  h.fire("agent_settled", { aborted: false });
+  h.start();
+  peer.fire("agent_settled", { aborted: false });
+  peer.start();
   assert.match(peer.context().messages[0].sections[SESSION_RULE_SECTION], /Edited manually/);
   editDirectoryRules(workspace.cwd, []);
   await h.command("reload");
+  h.fire("agent_settled", { aborted: false });
+  h.start();
+  peer.fire("agent_settled", { aborted: false });
+  peer.start();
   assert.equal(peer.context(), undefined);
 
   rmSync(join(workspace.cwd, DIRECTORY_RULE_FILE));
@@ -1402,7 +1438,9 @@ test("a rule change cancels in-flight reviews and reviews only a fresh window af
   const stale = { stopReason: "stop", content: [{ type: "text", text: JSON.stringify({ score: 84, reason: "obsolete", findings: [{ rule: "Old rule", evidence: "stale", action: "obsolete" }] }) }] };
   release(stale);
   await h.flush();
-  assert.doesNotMatch(JSON.stringify(h.context().messages), /obsolete|Old rule/);
+  const afterRuleChange = h.context();
+  assert.match(afterRuleChange.messages[0].sections[SESSION_RULE_SECTION], /Old rule/);
+  assert.doesNotMatch(JSON.stringify(afterRuleChange.messages.slice(1)), /obsolete|Old rule/);
   h.call(true);
   h.call(true);
   await h.flush();
@@ -1410,7 +1448,7 @@ test("a rule change cancels in-flight reviews and reviews only a fresh window af
   const payload = JSON.parse(h.requests[0].context.messages[0].content);
   assert.deepEqual(payload.evidence.map((event: any) => event.operation), [4, 5]);
   assert.deepEqual(payload.directoryRules.map((r: any) => r.text), ["New rule"]);
-  const feedback = JSON.stringify(h.context().messages);
+  const feedback = JSON.stringify(h.context().messages.slice(1));
   assert.match(feedback, /本轮快照的工具证据：第 4–5 次实际操作/);
   assert.doesNotMatch(feedback, /obsolete|Old rule|第 3–5 次/);
   h.fire("agent_settled", { aborted: false });
@@ -1559,6 +1597,8 @@ test("ready and post-settlement reviews from a prior rules revision are not deli
   h.call(true);
   await h.flush();
   await h.command("add Replacement");
+  h.fire("agent_settled", { aborted: false });
+  h.start();
   const result = h.context();
   assert.match(result.messages[0].sections[SESSION_RULE_SECTION], /Replacement/);
   assert.doesNotMatch(JSON.stringify(result.messages), /行为纠偏|历史纠偏|评审回执|Rule pending repeal/);

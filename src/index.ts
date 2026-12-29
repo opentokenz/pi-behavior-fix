@@ -36,6 +36,7 @@ type RunSession = {
   judgeSkippedBudget: number;
   judgeQueued?: { ctx: ExtensionContext; input: JudgeInput };
   rulesRevision?: string;
+  sessionRulesSection?: string;
   globalRules: string;
   userRequest?: string;
   judgments: Judgment[];
@@ -284,6 +285,7 @@ export default function (pi: ExtensionAPI) {
     });
     const prompt = "prompt" in event && typeof event.prompt === "string" ? event.prompt : "";
     const userRequest = judgeUserRequest(prompt);
+    const initialRules = refreshDirectory(ctx);
     run = {
       id,
       controller: new AbortController(),
@@ -297,7 +299,9 @@ export default function (pi: ExtensionAPI) {
       judgeSkippedBudget: 0,
       judgeModel: judge.model,
       judgeThinking: judge.thinking,
-      rulesRevision: refreshDirectory(ctx).revision,
+      rulesRevision: initialRules.revision,
+      ...(mode === "on" && (initialRules.directory.length || initialRules.legacy.length)
+        ? { sessionRulesSection: formatSessionRules(initialRules.directory, initialRules.legacy) } : {}),
       globalRules: "",
       ...(userRequest ? { userRequest } : {}),
       judgments: [],
@@ -354,14 +358,15 @@ export default function (pi: ExtensionAPI) {
     }
     current.noticeCandidates = undefined;
     current.noticeConfirmed = undefined;
-    const rules = refreshDirectory(ctx);
-    // Adopt another session's approved changes only at a request boundary.
+    const rules = sessionRules(ctx);
+    // Session rules stay frozen for the whole user run so the system prompt and its prefix cache remain stable.
     if (!current.judgeWindow) openJudgeWindow(current);
     const messages = [...event.messages];
     const head = messages[0];
-    const withRules = !!(rules.directory.length || rules.legacy.length) && head?.role === "system";
+    const rulesSection = current.sessionRulesSection;
+    const withRules = rulesSection !== undefined && head?.role === "system";
     if (withRules) {
-      messages[0] = { ...head, sections: { ...head.sections, [SESSION_RULE_SECTION]: formatSessionRules(rules.directory, rules.legacy) } };
+      messages[0] = { ...head, sections: { ...head.sections, [SESSION_RULE_SECTION]: rulesSection } };
     }
     // Progress reminders still require a trailing tool result. Ready reviews do not.
     let index = messages.length - 1;
@@ -370,7 +375,8 @@ export default function (pi: ExtensionAPI) {
       if (role === "user" || role === "assistant") { index = -1; break; }
     }
     const feedback: string[] = [];
-    if (current.pendingFeedback) feedback.push(current.pendingFeedback);
+    const pendingFeedback = current.pendingFeedback;
+    if (pendingFeedback) feedback.push(pendingFeedback);
     const progress = current.observer.progress;
     if (index >= 0 && progress.reminderDue) {
       feedback.push(`[${REMINDER}] ${progress.calls} top-level tool calls and ${progress.secondsSinceUpdate}s since the last visible progress (or task start). Give a brief factual update in the user's language now: confirmed findings, problems if any, and next step. Then continue authorized work. Do not ask for re-approval or stop solely for this reminder.`);
@@ -437,6 +443,7 @@ export default function (pi: ExtensionAPI) {
         : message.content;
       messages[userIndex] = { ...message, content: [...content, { type: "text", text: "\n\n" + injected }] };
     }
+    if (pendingFeedback) current.pendingFeedback = undefined;
     if (liveCorrections.length) current.noticeCandidates = liveCorrections;
     return { messages };
   });
@@ -668,15 +675,15 @@ export default function (pi: ExtensionAPI) {
           if (action === "reload" && !value) {
             const snapshot = directoryStore.update(ctx.cwd);
             setDirectory(ctx, snapshot);
-            ctx.ui.notify(`已载入 ${snapshot.rules.length} 条目录规则；同目录会话从下一次正常模型请求采用。`, "info");
+            ctx.ui.notify(`已载入 ${snapshot.rules.length} 条目录规则；同目录会话从下一次用户任务采用。`, "info");
           } else if (action === "add") {
             if (!validRuleText(value)) throw new Error(`规则须为不含控制字符的单行文本（1–${SESSION_RULE_TEXT_LIMIT} 字符）。`);
             const snapshot = directoryStore.update(ctx.cwd, { operation: "add", text: value });
             setDirectory(ctx, snapshot);
             const position = snapshot.rules.findIndex(rule => rule.text === value) + 1;
-            ctx.ui.notify(`目录规则已保存为第 ${position} 条。${feedbackEnabled(ctx) ? "从下一次模型请求起适用，不中断正在执行的操作。" : "本会话反馈已关闭。"}`, "info");
+            ctx.ui.notify(`目录规则已保存为第 ${position} 条。${feedbackEnabled(ctx) ? "从下一次用户任务起适用，不中断正在执行的操作。" : "本会话反馈已关闭。"}`, "info");
           } else if (action === "remove" && value) {
-            const after = "后续请求不再注入该规则，不会撤回已经发出的请求。";
+            const after = "从下一次用户任务起不再注入该规则，不会撤回已经发出的请求。";
             if (/^\d+$/.test(value)) {
               const view = listedRules;
               if (!view?.revision || view.cwd !== ctx.cwd || view.revision !== rules.directoryRevision) {
