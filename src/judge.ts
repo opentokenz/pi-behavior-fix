@@ -7,10 +7,22 @@ export const JUDGE_AFTER = 20;
 export const JUDGE_MAX_REVIEWS = 10;
 export const JUDGE_TOKEN_BUDGET = 100_000;
 const JUDGE_TIMEOUT = 60_000;
+const JUDGE_MAX_ATTEMPTS = 2;
 const EVIDENCE_LIMITS = { events: 60, replyChars: 1600 } as const;
 const RESPONSE_LIMITS = { ruleChars: 100, detailChars: 300 } as const;
 type Thinking = ReturnType<ExtensionAPI["getThinkingLevel"]>;
 type Finding = { rule: string; evidence: string; action: string };
+const FINDING_CHECK_KEYS = ["progressText", "verificationReport", "duplicateRead", "editRead", "verification", "inspect", "opening", "progress", "retry"] as const;
+export function findingKey(finding: Pick<Finding, "rule">) {
+  const rule = finding.rule.trim();
+  for (const key of FINDING_CHECK_KEYS) {
+    if (new RegExp(`\\b${key}\\b`, "i").test(rule)) return `check:${key}`;
+  }
+  if (/首次(?:调用)?工具|开场|opening/i.test(rule)) return "check:opening";
+  if (/进度|progress/i.test(rule)) return "check:progress";
+  if (/编辑前.*(?:阅读|read)|editRead|重新\s*read/i.test(rule)) return "check:editRead";
+  return `rule:${rule.toLowerCase().replace(/\s+/g, " ")}`;
+}
 type ReviewSnapshot = {
   // A contiguous suffix of tool evidence ending at Judgment.operations, when provable.
   firstToolOperation?: number;
@@ -25,6 +37,8 @@ export type Judgment = {
   rulesRevision?: string;
   durationMs: number;
   delivered?: boolean;
+  mergedFindings?: number;
+  attempts?: number;
   usage?: { input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens: number };
   costUsd?: number;
   score?: number | null;
@@ -135,12 +149,14 @@ export async function evaluate(
   let identity = { provider: "unknown", model: modelSetting, thinking };
   let usage: Judgment["usage"];
   let costUsd: number | undefined;
+  let attempts = 0;
   const result = (status: Judgment["status"], detail?: Pick<Judgment, "score" | "reason" | "findings">): Judgment =>
-    ({ identity, operations: input.totalOperations, status, durationMs: Date.now() - start, ...(usage ? { usage } : {}), ...(costUsd !== undefined ? { costUsd } : {}), ...detail });
+    ({ identity, operations: input.totalOperations, status, durationMs: Date.now() - start, ...(usage ? { usage } : {}), ...(costUsd !== undefined ? { costUsd } : {}), ...(attempts > 1 ? { attempts } : {}), ...detail });
   if (modelSetting !== "same" && separator < 1) return result("invalid_config");
   const mainSignal = ctx.signal;
-  const cancelled = () => mainSignal?.aborted || backgroundSignal?.aborted;
-  const signal = AbortSignal.any([AbortSignal.timeout(JUDGE_TIMEOUT), ...(mainSignal ? [mainSignal] : []), ...(backgroundSignal ? [backgroundSignal] : [])]);
+  const cancelled = () => Boolean(mainSignal?.aborted || backgroundSignal?.aborted);
+  if (cancelled()) return result("error");
+  const evidence = manualRules ? input.evidence.filter(event => "tool" in event) : input.evidence;
   try {
     const model = modelSetting === "same" ? ctx.model : ctx.modelRegistry.find(modelSetting.slice(0, separator), modelSetting.slice(separator + 1));
     identity = { provider: model?.provider ?? "unknown", model: model?.id ?? modelSetting, thinking };
@@ -152,36 +168,61 @@ export async function evaluate(
     const directoryRules = manualRules?.directory.target === target ? manualRules.directory.active : undefined;
     if (!rules.trim() && !sessionRules?.length && !directoryRules?.length) return result("unavailable");
     // Even opted-in reviews get only explicitly active rules, not replies that can quote revoked rules.
-    const evidence = manualRules ? input.evidence.filter(event => "tool" in event) : input.evidence;
-    if (signal.aborted) return result(cancelled() ? "error" : "timeout");
-    // Registry owns provider registration, auth and thinking translation. Never read credentials into the evidence.
-    let onAbort: (() => void) | undefined;
-    const aborted = new Promise<never>((_, reject) => {
-      onAbort = () => reject(signal.reason);
-      signal.addEventListener("abort", onAbort, { once: true });
-      if (signal.aborted) onAbort();
-    });
-    let response;
-    try {
-      response = await Promise.race([ctx.modelRegistry.streamSimple(model, {
-        systemPrompt: SYSTEM,
-        messages: [{ role: "user", content: JSON.stringify({ rules, ...input, evidence, ...(sessionRules?.length ? { sessionRules } : {}), ...(directoryRules?.length ? { directoryRules } : {}) }), timestamp: Date.now() }],
-      }, { reasoning: thinking === "off" ? undefined : thinking as Exclude<Thinking, "off">, signal }).result(), aborted]);
-    } finally {
-      if (onAbort) signal.removeEventListener("abort", onAbort);
+    while (true) {
+      attempts++;
+      if (cancelled()) return result("error");
+      const timeoutSignal = AbortSignal.timeout(JUDGE_TIMEOUT);
+      const signal = AbortSignal.any([timeoutSignal, ...(mainSignal ? [mainSignal] : []), ...(backgroundSignal ? [backgroundSignal] : [])]);
+      if (signal.aborted) {
+        if (!cancelled() && attempts < JUDGE_MAX_ATTEMPTS) continue;
+        return result(cancelled() ? "error" : "timeout");
+      }
+      // Registry owns provider registration, auth and thinking translation. Never read credentials into the evidence.
+      let onAbort: (() => void) | undefined;
+      const aborted = new Promise<never>((_, reject) => {
+        onAbort = () => reject(signal.reason);
+        signal.addEventListener("abort", onAbort, { once: true });
+        if (signal.aborted) onAbort();
+      });
+      let response;
+      try {
+        response = await Promise.race([ctx.modelRegistry.streamSimple(model, {
+          systemPrompt: SYSTEM,
+          messages: [{ role: "user", content: JSON.stringify({ rules, ...input, evidence, ...(sessionRules?.length ? { sessionRules } : {}), ...(directoryRules?.length ? { directoryRules } : {}) }), timestamp: Date.now() }],
+        }, { reasoning: thinking === "off" ? undefined : thinking as Exclude<Thinking, "off">, signal }).result(), aborted]);
+      } catch {
+        if (cancelled()) return result("error");
+        if (attempts < JUDGE_MAX_ATTEMPTS) continue;
+        return result(signal.aborted ? "timeout" : "error");
+      } finally {
+        if (onAbort) signal.removeEventListener("abort", onAbort);
+      }
+      if (response.usage) {
+        const { input: inputTokens = 0, output = 0, cacheRead = 0, cacheWrite = 0, totalTokens = 0 } = response.usage;
+        usage = {
+          input: (usage?.input ?? 0) + inputTokens,
+          output: (usage?.output ?? 0) + output,
+          cacheRead: (usage?.cacheRead ?? 0) + cacheRead,
+          cacheWrite: (usage?.cacheWrite ?? 0) + cacheWrite,
+          totalTokens: (usage?.totalTokens ?? 0) + totalTokens,
+        };
+        const rawCost = (response.usage as { cost?: { total?: unknown } }).cost?.total;
+        if (typeof rawCost === "number" && Number.isFinite(rawCost)) costUsd = (costUsd ?? 0) + rawCost;
+      }
+      if (cancelled()) return result("error");
+      if (signal.aborted) {
+        if (attempts < JUDGE_MAX_ATTEMPTS) continue;
+        return result("timeout");
+      }
+      if (response.stopReason !== "stop") {
+        if (attempts < JUDGE_MAX_ATTEMPTS) continue;
+        return result("error");
+      }
+      const parsed = parseJudgment(response.content.flatMap(c => c.type === "text" ? [c.text] : []).join("\n"));
+      return parsed ? { ...result("ok", parsed), snapshot: snapshotOf(input, evidence) } : result("invalid_response");
     }
-    if (response.usage) {
-      const { input, output, cacheRead, cacheWrite, totalTokens } = response.usage;
-      usage = { input, output, cacheRead, cacheWrite, totalTokens };
-      const rawCost = (response.usage as { cost?: { total?: unknown } }).cost?.total;
-      if (typeof rawCost === "number" && Number.isFinite(rawCost)) costUsd = rawCost;
-    }
-    if (signal.aborted) return result(cancelled() ? "error" : "timeout");
-    if (response.stopReason !== "stop") return result("error");
-    const parsed = parseJudgment(response.content.flatMap(c => c.type === "text" ? [c.text] : []).join("\n"));
-    return parsed ? { ...result("ok", parsed), snapshot: snapshotOf(input, evidence) } : result("invalid_response");
   } catch {
-    return result(signal.aborted && !cancelled() ? "timeout" : "error");
+    return result("error");
   }
 }
 

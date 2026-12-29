@@ -157,9 +157,9 @@ export class Observer {
     else this.attempted++;
     const builtin = this.builtins.has(event.toolName);
     const info: Pending = { name: event.toolName, builtin, parent, operationSignature: digest({ tool: event.toolName, args: event.args }), batch: this.batch, order: ++this.order, before };
-    if (builtin && event.args && typeof event.args === "object") {
+    if (event.args && typeof event.args === "object") {
       const args = event.args as Record<string, unknown>;
-      if (typeof args.path === "string" && ["read", "edit", "write"].includes(info.name)) {
+      if (builtin && typeof args.path === "string" && ["read", "edit", "write"].includes(info.name)) {
         const path = args.path.startsWith("~/") ? resolve(homedir(), args.path.slice(2)) : resolve(this.cwd, args.path);
         info.path = path;
         if (info.name === "read") info.signature = digest({ ...args, path });
@@ -168,9 +168,12 @@ export class Observer {
           info.retry = this.failedEdits.get(path);
         }
       }
-      if (info.name === "bash" && typeof args.command === "string") {
+      if (builtin && info.name === "bash" && typeof args.command === "string") {
         info.bash = observeBash(args.command, this.verifyCommands);
         info.repos = this.repos.bash(args.command, this.cwd);
+      } else if (info.name === "ctx_execute" && typeof args.language === "string" && /^(?:shell|bash|sh)$/i.test(args.language.trim()) && typeof args.code === "string") {
+        info.bash = observeBash(args.code, this.verifyCommands, { requireStatusMarker: true });
+        info.repos = this.repos.bash(args.code, this.cwd);
       }
     }
     this.pending.set(event.toolCallId, info);
@@ -203,7 +206,10 @@ export class Observer {
       this.effectiveExecuted++;
       this.firstToolVisible ??= this.sawVisible;
     }
-    if (!info.builtin) return countedOperation ? info.operationSignature : undefined;
+    if (!info.builtin) {
+      if (info.bash) this.recordShellEvidence(info, event);
+      return countedOperation ? info.operationSignature : undefined;
+    }
 
     if (info.name === "read" && info.path && info.signature && !event.isError) {
       this.known.add(info.path);
@@ -236,6 +242,11 @@ export class Observer {
       for (const [key, read] of this.batchReads) if (read.path === info.path) this.batchReads.delete(key);
     }
     if (info.bash?.inspection) addCheck(this.checks, "inspect", false);
+    if (info.name === "bash") this.recordShellEvidence(info, event);
+    return countedOperation ? info.operationSignature : undefined;
+  }
+
+  private recordShellEvidence(info: Pending, event: ToolEnd) {
     if (info.bash?.verification) {
       for (const { command, passed } of verificationResults(info.bash.verification, event.result, event.isError)) {
         if (!command) {
@@ -256,12 +267,11 @@ export class Observer {
           this.signals.push({ type: "validation", repo, command, passed, operation: this.effectiveExecuted, ...(signature ? { signature } : {}) });
         }
       }
-    } else if (info.name === "bash" && !info.bash?.onlyInspection && !event.isError) {
+    } else if ((info.name === "bash" || info.bash) && !info.bash?.onlyInspection && !event.isError) {
       // Arbitrary shell commands may mutate files; retain no proof of subsequent verification.
       this.clearValidations("unknown-bash", info.repos?.touched ?? [this.repos.cwdRepo()]);
       this.batchReads.clear();
     }
-    return countedOperation ? info.operationSignature : undefined;
   }
 
   private stateFor(repo: RepoInfo) {

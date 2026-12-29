@@ -665,3 +665,49 @@ test("a single known verifier with adjacent captured EXIT_CODE uses its unique m
     assert.equal(h.finish().checks.verificationReport, undefined);
   }
 });
+
+test("rtk-prefixed Maven, compound safe prefixes, and marker scripts are recognized", () => {
+  const h = harness();
+  h.tool("bash", { command: "cd /repo && rm -f /tmp/a.log && rtk mvn -pl service-a -am test -Dtest=FooTest -q" });
+  h.tool("bash", { command: "rtk pnpm run type-check" });
+  h.tool("bash", {
+    command: 'rtk mvn -pl service-a test -Dtest=FooTest > /tmp/mvn.log 2>&1; code=$?; echo "EXIT=$code"; grep -E "Tests run|BUILD" /tmp/mvn.log | tail -n 30',
+  }, true, true, undefined, result("EXIT=0"));
+  const report = h.finish();
+  assert.deepEqual(report.checks.verification, { passed: 3, total: 3 });
+  assert.deepEqual(report.metrics.verificationEvidence, { passed: 3, failed: 0, unknown: 0 });
+});
+
+test("unrecognized compound shell commands do not create verification evidence", () => {
+  for (const command of [
+    "touch marker && rtk mvn test",
+    "rtk mvn test > /tmp/log 2>&1 &",
+    'echo "exit=rc"',
+    "cd /repo && echo done && rtk mvn test",
+  ]) {
+    const h = harness();
+    h.tool("bash", { command }, true, true, undefined, result("EXIT=0\nexit=0"));
+    assert.equal(h.finish().checks.verification, undefined);
+    assert.deepEqual(h.finish().metrics.verificationEvidence, { passed: 0, failed: 0, unknown: 0 });
+  }
+});
+
+test("ctx_execute shell scripts require an explicit status marker and honor it", () => {
+  const code = 'cd /repo\nrtk mvn -pl service-a -am test -Dtest=FooTest > /tmp/mvn.log 2>&1\nrc=$?\necho "exit=$rc"\ngrep -nE \'BUILD|Tests run\' /tmp/mvn.log | head -20';
+  const ok = harness();
+  ok.tool("ctx_execute", { language: "shell", code }, true, true, undefined, result("BUILD SUCCESS\nexit=0"));
+  assert.deepEqual(ok.finish().checks.verification, { passed: 1, total: 1 });
+  const failed = harness();
+  failed.tool("ctx_execute", { language: "bash", code }, true, true, undefined, result("BUILD FAILURE\nexit=1"));
+  assert.deepEqual(failed.finish().checks.verification, { passed: 0, total: 1 });
+  const unmarked = harness();
+  unmarked.tool("ctx_execute", { language: "sh", code: "cd /repo && rtk mvn -pl service-a test -q" }, true, true, undefined, result("BUILD SUCCESS"));
+  assert.equal(unmarked.finish().checks.verification, undefined);
+  assert.deepEqual(unmarked.finish().metrics.verificationEvidence, { passed: 0, failed: 0, unknown: 0 });
+  const echo = harness();
+  echo.tool("ctx_execute", { language: "shell", code: 'echo "exit=rc"' }, true, true, undefined, result("exit=rc"));
+  assert.deepEqual(echo.finish().metrics.verificationEvidence, { passed: 0, failed: 0, unknown: 0 });
+  const js = harness();
+  js.tool("ctx_execute", { language: "javascript", code }, true, true, undefined, result("exit=0"));
+  assert.deepEqual(js.finish().metrics.verificationEvidence, { passed: 0, failed: 0, unknown: 0 });
+});

@@ -595,6 +595,11 @@ test("evaluation retains operations beyond a threshold across parallel batches",
   assert.match(first, /第 1–20 次实际操作。投递时本轮已完成 25 次实际操作；快照后第 21–25 次未纳入本次评审/);
   assert.equal(h.requests.length, 1);
   assert.equal(JSON.parse(h.requests[0].context.messages[0].content).totalOperations, 20);
+  h.response(JSON.stringify({
+    score: 80,
+    reason: "第二次评审发现新问题",
+    findings: [{ rule: "执行校验", evidence: "尚未补充验证", action: "先补充验证再汇报" }],
+  }));
   for (let i = 0; i < 15; i++) h.call(true);
   await h.flush();
   const second = h.context().messages[1].content[1].text;
@@ -603,6 +608,72 @@ test("evaluation retains operations beyond a threshold across parallel batches",
   const input = JSON.parse(h.requests[1].context.messages[0].content);
   assert.equal(input.totalOperations, 40);
   assert.equal(input.evidence.filter((e: any) => e.tool).length, 20);
+});
+
+test("duplicate findings are merged within and across reviews while original reports are preserved", async () => {
+  const h = harness("on", "same", "same", "2");
+  h.start();
+  for (let i = 0; i < 2; i++) h.call(true);
+  await h.flush();
+  h.response(JSON.stringify({
+    score: 70,
+    reason: "发现重复与新增问题",
+    findings: [
+      { rule: "进度反馈", evidence: "重复的进度问题", action: "及时汇报" },
+      { rule: "执行校验", evidence: "尚未补充验证", action: "先补充验证再汇报" },
+      { rule: "执行校验", evidence: "同一条校验问题重复出现", action: "先补充验证再汇报" },
+    ],
+  }));
+  for (let i = 0; i < 2; i++) h.call(true);
+  await h.flush();
+  const feedback = h.context().messages[1].content[1].text;
+  assert.equal((feedback.match(/- 规则：/g) ?? []).length, 2);
+  assert.match(feedback, /- 规则：进度反馈/);
+  assert.match(feedback, /- 规则：执行校验/);
+  h.fire("agent_settled", { aborted: false });
+  const report = h.entries.at(-1)!.data as Report;
+  assert.equal(report.judgments?.length, 2);
+  assert.equal(report.judgments?.[0].delivered, true);
+  assert.equal(report.judgments?.[0].mergedFindings, undefined);
+  assert.equal(report.judgments?.[1].delivered, true);
+  assert.equal(report.judgments?.[1].mergedFindings, 2);
+  assert.equal(report.judgments?.[1].findings?.length, 3);
+});
+
+test("a review whose findings were all delivered earlier is marked delivered without injecting feedback", async () => {
+  const h = harness("on", "same", "same", "2");
+  h.start();
+  for (let i = 0; i < 4; i++) h.call(true);
+  await h.flush();
+  const feedback = h.context().messages[1].content[1].text;
+  assert.equal((feedback.match(/- 规则：/g) ?? []).length, 1);
+  h.fire("agent_settled", { aborted: false });
+  const report = h.entries.at(-1)!.data as Report;
+  assert.equal(report.judgments?.length, 2);
+  assert.equal(report.judgments?.[0].mergedFindings, undefined);
+  assert.equal(report.judgments?.[1].delivered, true);
+  assert.equal(report.judgments?.[1].mergedFindings, 1);
+  assert.equal(report.judgments?.[1].findings?.length, 1);
+});
+
+test("a transport error is retried once and accumulates usage", async () => {
+  const h = harness("on", "same", "same", "1");
+  let calls = 0;
+  (h.ctx.modelRegistry as any).streamSimple = () => {
+    calls++;
+    if (calls === 1) return { result: () => Promise.reject(new Error("network error")) };
+    return { result: async () => ({ stopReason: "stop", usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15 }, content: [{ type: "text", text: JSON.stringify({ score: 100, reason: "未发现明确违规", findings: [] }) }] }) };
+  };
+  h.start();
+  h.call(true);
+  await h.flush();
+  h.context();
+  h.fire("agent_settled", { aborted: false });
+  const judge = h.entries.at(-1)!.data.judgments[0];
+  assert.equal(calls, 2);
+  assert.equal(judge.status, "ok");
+  assert.equal(judge.attempts, 2);
+  assert.deepEqual(judge.usage, { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15 });
 });
 
 test("evaluation threshold is independently configurable", async () => {
@@ -774,6 +845,7 @@ test("an unresponsive evaluator times out quickly and leaves the main request us
   assert.equal(h.context(), undefined);
   h.fire("agent_settled", { aborted: false });
   assert.equal(h.entries.at(-1)!.data.judgments[0].status, "timeout");
+  assert.equal(h.entries.at(-1)!.data.judgments[0].attempts, 2);
 });
 
 test("a cancelled run does not start an evaluation request", async () => {
@@ -1322,6 +1394,25 @@ test("verify-invalidated gate refuses once until the same validation passes and 
   assert.equal(h.entries.at(-1)!.customType, REPORT_ENTRY);
 });
 
+test("ctx_execute shell verifications are recognized and invalidated by later edits", async () => {
+  const h = harness("on", "off", "same", "100", undefined, isolatedWorkspace(), undefined, {}, { prompt: "fix a" });
+  h.start();
+  h.assistant("goal");
+  fireTool(h, "ctx_execute", {
+    language: "shell",
+    code: 'rtk mvn -pl service-a -am test -Dtest=FooTest > /tmp/mvn-test.log 2>&1\nrc=$?\necho "exit=$rc"\ngrep -nE \'BUILD|Tests run\' /tmp/mvn-test.log | head -20',
+  }, false, "BUILD SUCCESS\nexit=0");
+  fireTool(h, "edit", { path: "a" });
+  assert.match(lastTextBlock(h.context()) ?? "", /此前已通过的验证/);
+  const blocked = await h.fire("agent_before_settle", { outcome: "completed", entries: [] });
+  assert.equal(blocked.continue, true);
+  assert.match(blocked.entries.at(-1).content, /rtk mvn -pl service-a -am test -Dtest=FooTest/);
+  h.fire("agent_settled", { aborted: false });
+  const record = h.entries.find(entry => entry.customType === RUN_RECORD_ENTRY)?.data as RunRecord;
+  assert.equal(record.gate.refusals, 1);
+  assert.equal(record.gate.blocked, true);
+});
+
 test("behavior-gate off keeps deterministic reminders but never blocks finish", async () => {
   const h = harness("on", "off", "same", "100", undefined, isolatedWorkspace(), undefined, {}, { flags: { "behavior-gate": "off" } });
   h.start();
@@ -1364,10 +1455,10 @@ test("a behavior-ab seed deterministically shadows a rule in observe arm", async
 });
 
 let testToolSerial = 0;
-function fireTool(h: ReturnType<typeof harness>, name: string, args: unknown) {
+function fireTool(h: ReturnType<typeof harness>, name: string, args: unknown, isError = false, text?: string) {
   const toolCallId = `new-${++testToolSerial}`;
   h.fire("tool_execution_start", { toolCallId, toolName: name, args });
-  h.fire("tool_execution_end", { toolCallId, toolName: name, isError: false, durationMs: 1, result: { content: [] } });
+  h.fire("tool_execution_end", { toolCallId, toolName: name, isError, durationMs: 1, result: { content: text === undefined ? [] : [{ type: "text", text }] } });
 }
 
 test("ready and post-settlement reviews from a prior rules revision are not delivered", async () => {

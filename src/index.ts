@@ -3,7 +3,7 @@ import { basename, dirname, resolve } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { confirmationsInPayload, formatCorrectionNotice, type LiveCorrection } from "./correction-notice.ts";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
-import { evaluate, formatJudgment, JudgeWindow, JUDGE_AFTER, JUDGE_MAX_REVIEWS, JUDGE_TOKEN_BUDGET, type JudgeInput, type Judgment } from "./judge.ts";
+import { evaluate, findingKey, formatJudgment, JudgeWindow, JUDGE_AFTER, JUDGE_MAX_REVIEWS, JUDGE_TOKEN_BUDGET, type JudgeInput, type Judgment } from "./judge.ts";
 import { JudgeConfigStore, validJudgeModel, validJudgeThinking } from "./judge-config.ts";
 import { DIRECTORY_RULE_FILE, DirectoryRuleStore, type DirectoryRuleSnapshot } from "./directory-rules.ts";
 import { Observer } from "./observer.ts";
@@ -38,6 +38,7 @@ type RunSession = {
   rulesRevision?: string;
   globalRules: string;
   judgments: Judgment[];
+  deliveredFindingKeys: Set<string>;
   pendingFeedback?: string;
   noticeCandidates?: LiveCorrection[];
   noticeConfirmed?: LiveCorrection[];
@@ -297,6 +298,7 @@ export default function (pi: ExtensionAPI) {
       rulesRevision: refreshDirectory(ctx).revision,
       globalRules: "",
       judgments: [],
+      deliveredFindingKeys: new Set(),
       errored: false,
       feedbackEnabled: mode === "on",
       mode,
@@ -378,13 +380,30 @@ export default function (pi: ExtensionAPI) {
     const liveCorrections: LiveCorrection[] = [];
     const observedOperations = current.observer.actualOperations;
     for (const review of ready) {
-      const text = formatJudgment(review, { observedOperations });
+      const findings = review.findings ?? [];
+      const kept: NonNullable<Judgment["findings"]> = [];
+      const keys = new Set<string>();
+      for (const finding of findings) {
+        const key = findingKey(finding);
+        if (current.deliveredFindingKeys.has(key) || keys.has(key)) continue;
+        keys.add(key);
+        kept.push(finding);
+      }
+      const merged = findings.length - kept.length;
+      if (merged > 0) review.mergedFindings = merged;
+      if (findings.length && !kept.length) {
+        review.delivered = true;
+        continue;
+      }
+      const deliverable = merged > 0 ? { ...review, findings: kept } : review;
+      const text = formatJudgment(deliverable, { observedOperations });
       if (text) {
         feedback.push(text);
-        if (ctx.mode === "tui" && ctx.hasUI && review.findings?.length) {
-          liveCorrections.push({ prompt: text, review, observedOperations });
+        if (ctx.mode === "tui" && ctx.hasUI && kept.length) {
+          liveCorrections.push({ prompt: text, review: deliverable, observedOperations });
         }
       }
+      for (const finding of kept) current.deliveredFindingKeys.add(findingKey(finding));
       review.delivered = true;
     }
     // A normally settled run may finish before its evaluator. Carry its undelivered
