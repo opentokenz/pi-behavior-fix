@@ -543,9 +543,34 @@ test("a TUI correction safely clips judge text and a display failure is neither 
   h.fire("message_start", accepted);
   assert.equal(attempted, 1);
   const visible = h.notices[0];
-  assert.match(visible, /规则：输出 要求；证据：证据 长+…；请模型：核对 并 继续/);
-  assert.doesNotMatch(visible, /renamed|\u001b|\u0007|\u202e|78\/100|仅报告理由/);
+  assert.match(visible, /触发了 1 个问题：/);
+  assert.match(visible, /^- 输出 要求$/m);
+  assert.doesNotMatch(visible, /规则：|证据：|请模型：|证据 长|renamed|\u001b|\u0007|\u202e|78\/100|仅报告理由/);
   assert.match(outgoing, /\u001b/); // Nothing rewrote the model-facing request.
+});
+
+test("a TUI correction notice lists every triggered problem in the same medium-length format", async () => {
+  const h = harness("on", "same", "same", "2");
+  const longRule = "执行与进度反馈：首次调用工具前简述目标与首步检查" + "补充".repeat(40);
+  h.response(JSON.stringify({ score: 76, reason: "两个问题", findings: [
+    { rule: "进度 progress 反馈", evidence: "checks.progress = {total:3, passed:1}", action: "及时汇报进度" },
+    { rule: longRule, evidence: "checks.opening = {total:1, passed:0}", action: "首次调用工具前简述目标与首步检查" },
+  ] }));
+  h.start();
+  for (let i = 0; i < 2; i++) h.call(true);
+  await h.flush();
+  const outgoing = h.context().messages[1].content[1].text;
+  h.fire("before_provider_request", { payload: { messages: [{ role: "tool", content: outgoing }] } });
+  h.fire("message_start", { message: { role: "assistant", stopReason: "stop" } });
+  const visible = h.notices.at(-1)!;
+  assert.match(visible, /^\[pi-behavior-fix\] 已提醒模型纠偏（尚未确认修正）\n触发了 2 个问题：\n/);
+  assert.match(visible, /- 第 1–2 次实际操作后没有向用户汇报进度，请及时汇报进度。/);
+  assert.match(visible, /- 执行与进度反馈：首次调用工具前简述目标与首步检查补充/);
+  assert.doesNotMatch(visible, /证据：|请模型：|本轮快照的工具证据|仅保留部分工具证据/);
+  const bullets = visible.split("\n").filter(line => line.startsWith("- "));
+  assert.equal(bullets.length, 2);
+  assert.ok(bullets.every(line => Array.from(line).length <= 82));
+  assert.ok(bullets.at(-1)!.endsWith("…"));
 });
 
 test("RPC receives the ordinary model nudge without a TUI notice", async () => {

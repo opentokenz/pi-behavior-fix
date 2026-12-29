@@ -1,8 +1,9 @@
-import { findingKey, formatJudgmentSnapshot, type Judgment } from "./judge.ts";
+import { findingKey, type Judgment } from "./judge.ts";
 
 export type LiveCorrection = { prompt: string; review: Judgment; observedOperations: number };
 
 const MAX_FINDINGS = 3;
+const ISSUE_LIMIT = 80;
 const PAYLOAD_FIELDS = ["system", "instructions", "systemInstruction", "messages", "input", "contents"] as const;
 const ANSI = /\u001b\[[0-?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
 
@@ -44,32 +45,22 @@ function progressMessage(review: Judgment): string {
 }
 
 export function formatCorrectionNotice(corrections: LiveCorrection[]): string | undefined {
-  const lines = ["[pi-behavior-fix] 已提醒模型纠偏（尚未确认修正）"];
-  let shown = 0;
-  let hidden = 0;
-  for (const { review, observedOperations } of corrections) {
-    const details = [];
-    let progressOnly = true;
+  const details: string[] = [];
+  let total = 0;
+  for (const { review } of corrections) {
     for (const finding of review.findings ?? []) {
-      if (findingKey(finding) === "check:progress") {
-        if (shown++ >= MAX_FINDINGS) { hidden++; continue; }
-        details.push(`- ${progressMessage(review)}`);
-        continue;
-      }
-      const rule = brief(finding.rule, 48);
-      const evidence = brief(finding.evidence, 110);
-      const action = brief(finding.action, 110);
-      if (!rule || !evidence || !action) continue;
-      if (shown++ >= MAX_FINDINGS) { hidden++; continue; }
-      progressOnly = false;
-      details.push(`- 规则：${rule}；证据：${evidence}；请模型：${action}`);
-    }
-    if (details.length) {
-      if (!progressOnly) lines.push(formatJudgmentSnapshot(review, { observedOperations }));
-      lines.push(...details);
+      const issue = findingKey(finding) === "check:progress"
+        ? progressMessage(review)
+        : brief(finding.rule, ISSUE_LIMIT);
+      if (!issue) continue;
+      total++;
+      if (details.length >= MAX_FINDINGS) continue;
+      details.push(`- ${issue}`);
     }
   }
-  if (lines.length === 1) return undefined;
+  if (!details.length) return undefined;
+  const lines = ["[pi-behavior-fix] 已提醒模型纠偏（尚未确认修正）", `触发了 ${total} 个问题：`, ...details];
+  const hidden = total - details.length;
   if (hidden) lines.push(`另有 ${hidden} 项纠偏，结算后可用 /b-fix status 查看。`);
   return lines.join("\n");
 }
