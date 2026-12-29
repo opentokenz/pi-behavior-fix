@@ -3,7 +3,7 @@ import { basename, dirname, resolve } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { confirmationsInPayload, formatCorrectionNotice, type LiveCorrection } from "./correction-notice.ts";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
-import { evaluate, findingKey, formatJudgment, JudgeWindow, JUDGE_AFTER, JUDGE_MAX_REVIEWS, JUDGE_TOKEN_BUDGET, type JudgeInput, type Judgment } from "./judge.ts";
+import { evaluate, findingKey, formatJudgment, judgeUserRequest, JudgeWindow, JUDGE_AFTER, JUDGE_MAX_REVIEWS, JUDGE_TOKEN_BUDGET, type JudgeInput, type Judgment } from "./judge.ts";
 import { JudgeConfigStore, validJudgeModel, validJudgeThinking } from "./judge-config.ts";
 import { DIRECTORY_RULE_FILE, DirectoryRuleStore, type DirectoryRuleSnapshot } from "./directory-rules.ts";
 import { Observer } from "./observer.ts";
@@ -37,6 +37,7 @@ type RunSession = {
   judgeQueued?: { ctx: ExtensionContext; input: JudgeInput };
   rulesRevision?: string;
   globalRules: string;
+  userRequest?: string;
   judgments: Judgment[];
   deliveredFindingKeys: Set<string>;
   pendingFeedback?: string;
@@ -104,7 +105,7 @@ export default function (pi: ExtensionAPI) {
 
   function openJudgeWindow(current: RunSession) {
     if (!current.judgeThreshold) return;
-    current.judgeWindow = new JudgeWindow(current.judgeThreshold, current.observer.actualOperations, current.observer.judgeChecks());
+    current.judgeWindow = new JudgeWindow(current.judgeThreshold, current.observer.actualOperations, current.observer.judgeChecks(), current.userRequest);
   }
 
   function changeSessionRule(ctx: ExtensionContext, change: SessionRuleChange) {
@@ -282,6 +283,7 @@ export default function (pi: ExtensionAPI) {
       gateMax: gate.max,
     });
     const prompt = "prompt" in event && typeof event.prompt === "string" ? event.prompt : "";
+    const userRequest = judgeUserRequest(prompt);
     run = {
       id,
       controller: new AbortController(),
@@ -297,6 +299,7 @@ export default function (pi: ExtensionAPI) {
       judgeThinking: judge.thinking,
       rulesRevision: refreshDirectory(ctx).revision,
       globalRules: "",
+      ...(userRequest ? { userRequest } : {}),
       judgments: [],
       deliveredFindingKeys: new Set(),
       errored: false,

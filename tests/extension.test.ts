@@ -754,6 +754,59 @@ test("external evaluation failures are surfaced without blocking the main task",
   assert.equal(h.entries.at(-1)!.data.judgments[0].status, "invalid_response");
 });
 
+test("a malformed response is retried once with a JSON format reminder", async () => {
+  const h = harness("on", "same", "same", "2");
+  h.response("not json");
+  h.start();
+  for (let i = 0; i < 2; i++) h.call(true);
+  await h.flush();
+  h.context();
+  assert.equal(h.requests.length, 2);
+  const first = JSON.parse(h.requests[0].context.messages[0].content);
+  const second = JSON.parse(h.requests[1].context.messages[0].content);
+  assert.equal(first.formatReminder, undefined);
+  assert.match(second.formatReminder, /合法 JSON/);
+  h.fire("agent_settled", { aborted: false });
+  const judgment = h.entries.at(-1)!.data.judgments[0];
+  assert.equal(judgment.status, "invalid_response");
+  assert.equal(judgment.attempts, 2);
+  assert.equal(judgment.usage.totalTokens, 318);
+});
+
+test("evaluator extracts JSON from prose and clips oversized response fields", async () => {
+  const h = harness("on", "same", "same", "2");
+  const json = JSON.stringify({ score: 85, reason: "r".repeat(400), findings: [{ rule: "x".repeat(120), evidence: "e".repeat(400), action: "立即处理" }] });
+  h.response(`评审结果如下：\n\`\`\`json\n${json}\n\`\`\`\n结束`);
+  h.start();
+  for (let i = 0; i < 2; i++) h.call(true);
+  await h.flush();
+  h.context();
+  assert.equal(h.requests.length, 1);
+  h.fire("agent_settled", { aborted: false });
+  const judgment = h.entries.at(-1)!.data.judgments[0];
+  assert.equal(judgment.status, "ok");
+  assert.equal(judgment.score, 85);
+  assert.equal(judgment.reason.length, 300);
+  assert.ok(judgment.reason.endsWith("…"));
+  assert.equal(judgment.findings[0].rule.length, 100);
+  assert.equal(judgment.findings[0].evidence.length, 300);
+  assert.equal(judgment.findings[0].action, "立即处理");
+});
+
+test("evaluator receives only a truncated redacted user request summary", async () => {
+  const h = harness("on", "same", "same", "2");
+  h.start("interactive", "user", `请修复登录页\r\nAuthorization: Bearer TESTTOKEN123456\r\npassword=hunter2\r\napi_key: sk-abcdefghijk\r\n${'业务细节'.repeat(250)}`);
+  for (let i = 0; i < 2; i++) h.call(true);
+  await h.flush();
+  h.context();
+  const input = JSON.parse(h.requests[0].context.messages[0].content);
+  assert.equal(typeof input.userRequest, "string");
+  const marker = "[" + "RED" + "ACTED" + "]";
+  assert.ok(input.userRequest.startsWith(`请修复登录页\nAuthorization: ${marker}\npassword=${marker}\napi_key: ${marker}\n`));
+  assert.ok(input.userRequest.endsWith("…"));
+  assert.ok(input.userRequest.length <= 801);
+  assert.doesNotMatch(input.userRequest, /TESTTOKEN123456|hunter2|sk-abcdefghijk/);
+});
 test("evaluation includes observed deterministic verification outcomes", async () => {
   const h = harness("on", "same", "same", "2");
   h.start();
@@ -846,6 +899,36 @@ test("an unresponsive evaluator times out quickly and leaves the main request us
   h.fire("agent_settled", { aborted: false });
   assert.equal(h.entries.at(-1)!.data.judgments[0].status, "timeout");
   assert.equal(h.entries.at(-1)!.data.judgments[0].attempts, 2);
+});
+
+test("a stalled evaluator is cut off by the hard deadline and aborts the stream", { timeout: 500 }, async t => {
+  t.mock.method(AbortSignal, "timeout", () => new AbortController().signal);
+  const pending: (() => void)[] = [];
+  t.mock.method(globalThis, "setTimeout", ((fn: () => void) => {
+    pending.push(fn);
+    return 0 as unknown as ReturnType<typeof setTimeout>;
+  }) as typeof setTimeout);
+  t.mock.method(globalThis, "clearTimeout", (() => {}) as typeof clearTimeout);
+  let aborted = 0;
+  const h = harness("on", "same", "same", "2");
+  (h.ctx.modelRegistry as any).streamSimple = (_model: unknown, _context: unknown, options: any) => {
+    options.signal.addEventListener("abort", () => { aborted++; });
+    return { result: () => new Promise(() => {}) };
+  };
+  h.start();
+  for (let i = 0; i < 2; i++) h.call(true);
+  await h.flush();
+  assert.equal(pending.length, 1);
+  pending.shift()!();
+  await h.flush();
+  assert.equal(pending.length, 1);
+  pending.shift()!();
+  await h.flush();
+  h.fire("agent_settled", { aborted: false });
+  const judgment = h.entries.at(-1)!.data.judgments[0];
+  assert.equal(judgment.status, "timeout");
+  assert.equal(judgment.attempts, 2);
+  assert.equal(aborted, 2);
 });
 
 test("a cancelled run does not start an evaluation request", async () => {
