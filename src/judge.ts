@@ -262,7 +262,7 @@ export async function evaluate(
         response = await Promise.race([ctx.modelRegistry.streamSimple(model, {
           systemPrompt: SYSTEM,
           messages: [{ role: "user", content: JSON.stringify(payload), timestamp: Date.now() }],
-        }, { reasoning: thinking === "off" ? undefined : thinking as Exclude<Thinking, "off">, signal }).result(), aborted, hardDeadline]);
+        }, { reasoning: thinking === "off" ? undefined : thinking as Exclude<Thinking, "off">, cacheRetention: "short", signal }).result(), aborted, hardDeadline]);
       } catch {
         if (cancelled()) return result("error");
         if (attempts < JUDGE_MAX_ATTEMPTS) continue;

@@ -282,6 +282,7 @@ test("external judge reviews the window payload, injects feedback once, and merg
   await h.flush();
   assert.equal(h.requests.length, 1);
   assert.equal(h.requests[0].options.reasoning, "max");
+  assert.equal(h.requests[0].options.cacheRetention, "short");
   const payload = JSON.parse(h.requests[0].context.messages[0].content);
   assert.deepEqual(Object.keys(payload).sort(), ["evidence", "omittedEvents", "operations", "rules", "totalOperations", "userRequest"]);
   assert.match(payload.rules, /GLOBAL RULES/);
