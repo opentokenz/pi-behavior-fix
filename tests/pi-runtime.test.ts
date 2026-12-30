@@ -15,7 +15,7 @@ import {
 const roots: string[] = [];
 after(() => { for (const root of roots) rmSync(root, { recursive: true, force: true }); });
 
-test("real Pi 1.10 loads the extension and persists feedback through a real session", { timeout: 20_000 }, async () => {
+test("real Pi 1.10 loads the lightweight extension and delivers late review history", { timeout: 20_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "behavior-fix-pi-runtime-"));
   roots.push(root);
   const agentDir = join(root, "agent");
@@ -87,19 +87,39 @@ test("real Pi 1.10 loads the extension and persists feedback through a real sess
     const extension = loaded.extensions.find(item => item.resolvedPath.endsWith("src/index.ts"));
     assert.ok(extension, JSON.stringify(loaded.extensions.map(item => item.resolvedPath)));
     assert.ok(extension.flags.has("behavior-fix"));
+    assert.ok(extension.flags.has("behavior-judge-model"));
+    assert.ok(extension.flags.has("behavior-judge-after"));
     assert.ok(extension.flags.has("behavior-judge-max-reviews"));
     assert.ok(extension.flags.has("behavior-judge-token-budget"));
-    assert.ok(extension.flags.has("behavior-verify-commands"));
+    assert.ok(!extension.flags.has("behavior-verify-commands"));
+    assert.ok(!extension.flags.has("behavior-gate"));
+    assert.ok(!extension.flags.has("behavior-ab"));
 
     const sessionManager = SessionManager.inMemory(cwd);
     const identity = { provider: "fake-local", model: "fake-model", thinking: "off" };
-    sessionManager.appendCustomEntry("pi-behavior-fix/report-v1", {
+    sessionManager.appendCustomEntry("pi-behavior-fix/review-v1", {
       version: 1,
       identity,
       timestamp: Date.now(),
       outcome: "completed",
-      checks: { editRead: { passed: 0, total: 1 } },
-      metrics: { attempted: 1, executed: 1, notExecuted: 0, errors: 0, maxGap: 1, visibleUpdates: 1, durationMs: 1, tokens: 1, outputTokens: 1, knownMutations: 0 },
+      operations: 20,
+      metrics: { attempted: 20, executed: 20, notExecuted: 0, errors: 0, visibleUpdates: 1, maxGap: 20, durationMs: 1000, tokens: 100 },
+      judgeRunId: "prior-run",
+      judgePending: 1,
+      judgments: [],
+    });
+    sessionManager.appendCustomEntry("pi-behavior-fix/late-judgment-v1", {
+      runId: "prior-run",
+      judgment: {
+        operations: 20,
+        identity,
+        status: "ok",
+        durationMs: 100,
+        delivered: false,
+        score: 70,
+        reason: "历史问题",
+        findings: [{ rule: "先读文件", evidence: "编辑前未读取", action: "修改前先 read 实际文件" }],
+      },
     });
 
     const { session } = await createAgentSession({
@@ -118,14 +138,14 @@ test("real Pi 1.10 loads the extension and persists feedback through a real sess
       await session.prompt("请确认集成测试。");
       assert.equal(requests.length, 1);
       const serialized = JSON.stringify(requests[0]);
-      assert.match(serialized, /\[历史行为纠偏\]/);
-      assert.match(serialized, /下一步：修改前先 read 实际文件/);
-      assert.doesNotMatch(serialized, /可观测综合分|上一轮耗时观察|上一轮得分依据/);
+      assert.match(serialized, /修改前先 read 实际文件/);
+      assert.doesNotMatch(serialized, /可观测综合分|上一轮得分依据|behavior-verify-commands/);
       const entries = sessionManager.getBranch();
-      const report = entries.find((entry: any) => entry.type === "custom" && entry.customType === "pi-behavior-fix/report-v1" && entry.data?.outcome === "completed" && entry.data?.metrics?.attempted === 1);
-      assert.ok(report);
-      const reports = entries.filter((entry: any) => entry.type === "custom" && entry.customType === "pi-behavior-fix/report-v1");
-      assert.equal(reports.length, 2);
+      const reviews = entries.filter((entry: any) => entry.type === "custom" && entry.customType === "pi-behavior-fix/review-v1");
+      assert.equal(reviews.length, 2);
+      const deliveries = entries.filter((entry: any) => entry.type === "custom" && entry.customType === "pi-behavior-fix/judgment-delivery-v1");
+      assert.equal(deliveries.length, 1);
+      assert.equal((deliveries[0] as any).data.runId, "prior-run");
     } finally {
       session.dispose();
     }

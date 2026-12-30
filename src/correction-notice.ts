@@ -49,7 +49,7 @@ export function formatCorrectionNotice(corrections: LiveCorrection[]): string | 
   let total = 0;
   for (const { review } of corrections) {
     for (const finding of review.findings ?? []) {
-      const issue = findingKey(finding) === "check:progress"
+      const issue = findingKey(finding) === "progress"
         ? progressMessage(review)
         : brief(finding.rule, ISSUE_LIMIT);
       if (!issue) continue;
@@ -59,8 +59,8 @@ export function formatCorrectionNotice(corrections: LiveCorrection[]): string | 
     }
   }
   if (!details.length) return undefined;
-  const lines = ["[pi-behavior-fix] 已提醒模型纠偏（尚未确认修正）", `触发了 ${total} 个问题：`, ...details];
+  const lines = ["[pi-behavior-fix] 已向模型发送行为反馈（尚未确认修正）", `触发了 ${total} 个问题：`, ...details];
   const hidden = total - details.length;
-  if (hidden) lines.push(`另有 ${hidden} 项纠偏，结算后可用 /b-fix status 查看。`);
+  if (hidden) lines.push(`另有 ${hidden} 项问题，结算后可用 /b-fix status 查看。`);
   return lines.join("\n");
 }

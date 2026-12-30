@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Evidence-based behavior scoring and next-turn feedback for Pi",
+  "description": "Lightweight LLM behavior review and correction feedback for Pi",
   "keywords": [
     "pi-package",
     "pi-extension"

@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { ProgressTracker } from "../src/progress-gate.ts";
 
-test("live reminder and scoring share the fourteenth call boundary", () => {
+test("live reminder uses the fourteenth call boundary", () => {
   const progress = new ProgressTracker();
   for (let i = 0; i < 13; i++) progress.recordTool();
   assert.equal(progress.checkDue, false);

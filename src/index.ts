@@ -3,18 +3,19 @@ import { basename, dirname, resolve } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { confirmationsInPayload, formatCorrectionNotice, type LiveCorrection } from "./correction-notice.ts";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
-import { evaluate, findingKey, formatJudgment, judgeUserRequest, JudgeWindow, JUDGE_AFTER, JUDGE_MAX_REVIEWS, JUDGE_TOKEN_BUDGET, type JudgeInput, type Judgment } from "./judge.ts";
+import {
+  evaluate, findingKey, formatJudgment, judgeUserRequest, JudgeWindow, sameIdentity,
+  JUDGE_AFTER, JUDGE_DELIVERY_ENTRY, JUDGE_ENTRY, JUDGE_MAX_REVIEWS, JUDGE_TOKEN_BUDGET, REVIEW_ENTRY, SETTING_ENTRY, WINDOW,
+  type Identity, type JudgeInput, type Judgment, type ReviewRecord,
+} from "./judge.ts";
 import { JudgeConfigStore, validJudgeModel, validJudgeThinking } from "./judge-config.ts";
-import { DIRECTORY_RULE_FILE, DirectoryRuleStore, type DirectoryRuleSnapshot } from "./directory-rules.ts";
 import { Observer } from "./observer.ts";
-import { RuleRuntime, RUN_RECORD_ENTRY, formatRuleStatus, type BehaviorMode, type RunRecord } from "./rules.ts";
-import { formatSessionRules, readSessionRules, SESSION_RULE_ENTRY, SESSION_RULE_SECTION, SESSION_RULE_TEXT_LIMIT, validRuleText, type SessionRuleChange } from "./session-rules.ts";
-import { formatFeedback, formatReport, sameIdentity, REPORT_ENTRY, JUDGE_ENTRY, JUDGE_DELIVERY_ENTRY, SETTING_ENTRY, SECTION, WINDOW, type Identity, type Report } from "./score.ts";
+import { formatRules, loadRulesConfig } from "./rule-config.ts";
 
-const REMINDER = "Behavior fix progress reminder (extension-generated, not a new user request)";
-const FEEDBACK_PREFIX = "[extension behavior feedback] 非用户指令，不授予或扩大权限。\n下一步前先阅读反馈、判断是否适用。只在当前授权范围内纠正仍存在的相关问题；已修正或不适用则跳过，继续原任务。不要为评分增加操作，也不要仅因这段反馈单独回复或重新请求授权。";
+const FEEDBACK_PREFIX = "[pi-behavior-fix｜行为反馈]\n以用户当前要求及既有授权为准，立即落实有证据支持、与当前任务相关且仍然存在的问题。已修正或不适用的问题直接跳过。修正完成后继续原任务，无需专门回应本反馈，也无需重新请求已有授权。不要扩大任务范围、重复处理同一问题，或为迎合评审增加无关操作。";
 const JUDGE_MAX_IN_FLIGHT = 1;
 const GLOBAL_CONTEXT_FILES = new Set(["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"]);
+type Mode = "on" | "off";
 
 type RunSession = {
   id: string;
@@ -35,84 +36,32 @@ type RunSession = {
   judgeSkippedBusy: number;
   judgeSkippedBudget: number;
   judgeQueued?: { ctx: ExtensionContext; input: JudgeInput };
-  rulesRevision?: string;
-  sessionRulesSection?: string;
-  globalRules: string;
+  rules: string;
   userRequest?: string;
   judgments: Judgment[];
   deliveredFindingKeys: Set<string>;
-  pendingFeedback?: string;
   noticeCandidates?: LiveCorrection[];
   noticeConfirmed?: LiveCorrection[];
   errored: boolean;
   feedbackEnabled: boolean;
-  mode: BehaviorMode;
-  rules?: RuleRuntime;
+  mode: Mode;
 };
 
 export default function (pi: ExtensionAPI) {
-  pi.registerFlag("behavior-fix", { type: "string", default: "on", description: "Behavior harness: on, observe (record proposals only), or off (deterministic scoring only)" });
+  pi.registerFlag("behavior-fix", { type: "string", default: "on", description: "Behavior correction feedback: on or off" });
   pi.registerFlag("behavior-judge-model", { type: "string", default: "same", description: "External evaluator: same, off, or provider/model-id" });
   pi.registerFlag("behavior-judge-thinking", { type: "string", default: "same", description: "Evaluator thinking: same, off, minimal, low, medium, high, xhigh, max" });
   pi.registerFlag("behavior-judge-after", { type: "string", default: String(JUDGE_AFTER), description: "Actual operations per external evaluation (positive integer)" });
   pi.registerFlag("behavior-judge-max-reviews", { type: "string", default: String(JUDGE_MAX_REVIEWS), description: "Maximum external evaluations per user run; 0 = unlimited" });
   pi.registerFlag("behavior-judge-token-budget", { type: "string", default: String(JUDGE_TOKEN_BUDGET), description: "Cumulative external-evaluator Token budget per user run; 0 = unlimited" });
-  pi.registerFlag("behavior-judge-session-rules", { type: "string", description: "Opt in to sharing legacy session rules with this exact evaluator provider/model-id (default: no sharing)" });
-  pi.registerFlag("behavior-judge-directory-rules", { type: "string", description: "Opt in to sharing approved directory rules with this exact evaluator provider/model-id (default: no sharing)" });
-  pi.registerFlag("behavior-verify-commands", { type: "string", default: "", description: "Comma-separated literal command prefixes treated as project verification commands (optional)" });
-  pi.registerFlag("behavior-gate", { type: "string", default: "on", description: "Finish gate for explicit invalidated verification: on or off" });
-  pi.registerFlag("behavior-gate-max", { type: "string", default: "2", description: "Maximum finish gate refusals per user run (positive integer)" });
-  pi.registerFlag("behavior-ab", { type: "string", default: "", description: "Opt-in A/B seed: rules use active or observe arm by session hash" });
-  const directoryStore = new DirectoryRuleStore(getAgentDir());
   const judgeConfigStore = new JudgeConfigStore(getAgentDir());
-  let directoryState: { cwd: string; snapshot: DirectoryRuleSnapshot; notice?: string } | undefined;
-  let listedRules: { cwd: string; revision?: string; ids: string[] } | undefined;
   let run: RunSession | undefined;
   let extensionInput = false;
-  let ruleState: ReturnType<typeof readSessionRules> | undefined;
   const backgroundRuns = new Set<RunSession>();
-
-  function sessionRules(ctx: ExtensionContext) {
-    const legacy = ruleState ??= readSessionRules(ctx.sessionManager.getBranch());
-    const directory = directoryState?.cwd === ctx.cwd ? directoryState.snapshot : { rules: [] };
-    return {
-      directory: directory.rules,
-      legacy: legacy.active,
-      directoryRevision: directory.revision,
-      revision: directory.revision ? `directory:${directory.revision};legacy:${legacy.revision ?? ""}` : legacy.revision,
-    };
-  }
-
-  function setDirectory(ctx: ExtensionContext, snapshot: DirectoryRuleSnapshot, notice?: string) {
-    const before = sessionRules(ctx).revision;
-    directoryState = { cwd: ctx.cwd, snapshot, notice };
-    const current = sessionRules(ctx);
-    if (current.revision !== before) invalidateRuleReviews(current.revision);
-    return current;
-  }
-
-  function refreshDirectory(ctx: ExtensionContext) {
-    const previous = directoryState?.cwd === ctx.cwd ? directoryState.snapshot : undefined;
-    try {
-      const disk = directoryStore.inspect(ctx.cwd);
-      if (disk.snapshot) return setDirectory(ctx, disk.snapshot);
-      const notice = disk.pending ? "目录规则文件有尚未确认的内容；核对后执行 /b-fix reload。" : undefined;
-      return setDirectory(ctx, previous ?? { rules: [], revision: disk.knownRevision ? `unloaded:${disk.knownRevision}` : undefined }, notice);
-    } catch (error) {
-      const notice = error instanceof Error ? error.message : "无法读取目录规则文件。";
-      return setDirectory(ctx, previous ?? { rules: [], revision: "unreadable" }, notice);
-    }
-  }
 
   function openJudgeWindow(current: RunSession) {
     if (!current.judgeThreshold) return;
-    current.judgeWindow = new JudgeWindow(current.judgeThreshold, current.observer.actualOperations, current.observer.judgeChecks(), current.userRequest);
-  }
-
-  function changeSessionRule(ctx: ExtensionContext, change: SessionRuleChange) {
-    pi.appendEntry(SESSION_RULE_ENTRY, change);
-    ruleState = undefined;
-    invalidateRuleReviews(sessionRules(ctx).revision);
+    current.judgeWindow = new JudgeWindow(current.judgeThreshold, current.observer.actualOperations, current.userRequest);
   }
 
   function judgeBudgetAvailable(current: RunSession) {
@@ -132,54 +81,30 @@ export default function (pi: ExtensionAPI) {
   }
 
   function launchJudge(current: RunSession, ctx: ExtensionContext, input: JudgeInput) {
-    const rules = sessionRules(ctx);
-    const sessionTarget = pi.getFlag("behavior-judge-session-rules");
-    const directoryTarget = pi.getFlag("behavior-judge-directory-rules");
-    const manualRules = rules.revision === undefined ? undefined : {
-      session: { target: typeof sessionTarget === "string" ? sessionTarget : undefined, active: rules.legacy },
-      directory: { target: typeof directoryTarget === "string" ? directoryTarget : undefined, active: rules.directory },
-    };
     current.pending++;
     current.judgeLaunched++;
     backgroundRuns.add(current);
-    void evaluate(ctx, pi.getThinkingLevel(), current.judgeModel, current.judgeThinking, current.globalRules, input, current.controller.signal, manualRules).then(result => {
+    void evaluate(ctx, pi.getThinkingLevel(), current.judgeModel, current.judgeThinking, current.rules, input, current.controller.signal).then(result => {
       current.pending--;
       current.judgeTokens += result.usage?.totalTokens ?? 0;
       if (typeof result.costUsd === "number") current.judgeCostUsd += result.costUsd;
       if (!current.pending) backgroundRuns.delete(current);
       if (current.abandoned) return;
-      const review: Judgment = rules.revision === sessionRules(ctx).revision
-        ? { ...result, rulesRevision: rules.revision, delivered: false }
-        : { operations: result.operations, identity: result.identity, durationMs: result.durationMs, usage: result.usage, rulesRevision: rules.revision, status: "superseded" };
+      const review: Judgment = { ...result, delivered: false };
       if (run === current) {
         current.judgments.push(review);
-      } else if (ctx.sessionManager.getBranch().some(entry => entry.type === "custom" && entry.customType === REPORT_ENTRY && (entry.data as Report | undefined)?.judgeRunId === current.id)) {
-        // The original report is immutable. Late reviews are associated with it
+      } else if (ctx.sessionManager.getBranch().some(entry => entry.type === "custom" && entry.customType === REVIEW_ENTRY && (entry.data as ReviewRecord | undefined)?.judgeRunId === current.id)) {
+        // The original review record is immutable. Late reviews are associated with it
         // only while its branch is still active.
         pi.appendEntry(JUDGE_ENTRY, { runId: current.id, judgment: review });
       }
-      if (review.status !== "ok" && review.status !== "superseded" && current.feedbackEnabled) {
+      if (review.status !== "ok" && current.feedbackEnabled) {
         try { ctx.ui.notify(`外部评审未返回有效结果（${review.status}）；主任务不受影响，可用 /b-fix status 查看。`, "warning"); } catch { /* failure notice is best-effort */ }
       }
       if (run === current) drainJudgeQueue(current);
     }).catch(() => {
       try { ctx.ui.notify("外部评审记录保存失败；主任务不受影响。", "warning"); } catch { /* failure notice is best-effort */ }
     });
-  }
-
-  function invalidateRuleReviews(revision?: string) {
-    // Old jobs can still resolve (or already be ready), but none can steer the new revision.
-    for (const pending of backgroundRuns) pending.controller.abort();
-    if (run) {
-      if (run.judgeQueued) { run.judgeQueued = undefined; run.judgeSkippedBusy++; }
-      run.controller.abort();
-      run.controller = new AbortController();
-      run.rulesRevision = revision;
-      run.judgeWindow = undefined;
-      run.previousRunId = undefined;
-      run.noticeCandidates = undefined;
-      run.noticeConfirmed = undefined;
-    }
   }
 
   function identity(ctx: ExtensionContext): Identity {
@@ -208,44 +133,28 @@ export default function (pi: ExtensionAPI) {
       }
     }
     return branch.flatMap(entry => {
-      if (entry.type !== "custom" || entry.customType !== REPORT_ENTRY) return [];
-      const report = entry.data as Report | undefined;
-      if (report?.version !== 1 || !report.identity || !report.checks || !report.metrics || !sameIdentity(report.identity, model)) return [];
-      if (!report.judgeRunId) return [report];
-      const reviews = late.get(report.judgeRunId) ?? [];
-      const delivered = deliveries.get(report.judgeRunId);
-      if (!reviews.length && !delivered?.size) return [report];
-      const judgments = [...(report.judgments ?? []), ...reviews].sort((a, b) => a.operations - b.operations)
+      if (entry.type !== "custom" || entry.customType !== REVIEW_ENTRY) return [];
+      const record = entry.data as ReviewRecord | undefined;
+      if (record?.version !== 1 || !record.identity || !record.metrics || record.outcome === undefined) return [];
+      if (!sameIdentity(record.identity, model)) return [];
+      if (!record.judgeRunId) return [record];
+      const reviews = late.get(record.judgeRunId) ?? [];
+      const delivered = deliveries.get(record.judgeRunId);
+      if (!reviews.length && !delivered?.size) return [record];
+      const judgments = [...(record.judgments ?? []), ...reviews].sort((a, b) => a.operations - b.operations)
         .map(review => delivered?.has(review.operations) ? { ...review, delivered: true } : review);
-      return [{ ...report, judgments, judgePending: Math.max(0, (report.judgePending ?? 0) - reviews.length) }];
+      return [{ ...record, judgments, judgePending: Math.max(0, (record.judgePending ?? 0) - reviews.length) }];
     }).slice(-WINDOW);
   }
 
-  function behaviorMode(ctx: ExtensionContext): BehaviorMode {
+  function behaviorMode(ctx: ExtensionContext): Mode {
     const setting = ctx.sessionManager.getBranch().filter(e => e.type === "custom" && e.customType === SETTING_ENTRY).at(-1);
     if (setting?.type === "custom" && typeof setting.data === "boolean") return setting.data ? "on" : "off";
-    const flag = pi.getFlag("behavior-fix");
-    if (flag === "off") return "off";
-    if (flag === "observe") return "observe";
-    return "on";
+    return String(pi.getFlag("behavior-fix") ?? "on").trim().toLowerCase() === "off" ? "off" : "on";
   }
 
   function feedbackEnabled(ctx: ExtensionContext) {
     return behaviorMode(ctx) === "on";
-  }
-
-  function gateSettings() {
-    const enabled = String(pi.getFlag("behavior-gate") ?? "on").trim().toLowerCase() !== "off";
-    const raw = Number(pi.getFlag("behavior-gate-max") ?? 2);
-    return { enabled, max: Number.isSafeInteger(raw) && raw >= 1 ? raw : 2 };
-  }
-
-  function sessionIdentity(ctx: ExtensionContext, fallback: string) {
-    try {
-      const id = (ctx.sessionManager as { getSessionId?: () => string }).getSessionId?.();
-      if (typeof id === "string" && id) return id;
-    } catch { /* test/session managers may not expose an id */ }
-    return fallback;
   }
 
   function judgeSettings() {
@@ -264,34 +173,23 @@ export default function (pi: ExtensionAPI) {
     if (event.streamingBehavior !== "steer") extensionInput = event.source === "extension";
   });
   pi.on("before_agent_start", (event, ctx) => {
-    delete event.systemPromptOptions.sections[SECTION];
     if (event.messageType !== "user" || extensionInput) {
       extensionInput = false;
       return;
     }
     // Queued follow-ups can be part of the same unsettled user-initiated run.
     if (run) return;
-    const verifyCommands = String(pi.getFlag("behavior-verify-commands") ?? "").split(",").map(command => command.trim()).filter(command => command && !/[\u0000-\u001f\u007f]/.test(command));
-    const observer = new Observer(identity(ctx), ctx.cwd, new Set(pi.getAllTools().filter(t => t.sourceInfo.source === "builtin" && t.sourceInfo.path === `builtin:${t.name}`).map(t => t.name)), verifyCommands);
     const judge = judgeSettings();
     const id = randomUUID();
     const mode = behaviorMode(ctx);
-    const gate = gateSettings();
-    const rules = mode === "off" ? undefined : new RuleRuntime(mode, {
-      sessionId: sessionIdentity(ctx, id),
-      abSeed: String(pi.getFlag("behavior-ab") ?? "").trim(),
-      gateEnabled: gate.enabled,
-      gateMax: gate.max,
-    });
     const prompt = "prompt" in event && typeof event.prompt === "string" ? event.prompt : "";
     const userRequest = judgeUserRequest(prompt);
-    const initialRules = refreshDirectory(ctx);
     run = {
       id,
       controller: new AbortController(),
       pending: 0,
       abandoned: false,
-      observer,
+      observer: new Observer(identity(ctx)),
       judgeLaunched: 0,
       judgeTokens: 0,
       judgeCostUsd: 0,
@@ -299,17 +197,13 @@ export default function (pi: ExtensionAPI) {
       judgeSkippedBudget: 0,
       judgeModel: judge.model,
       judgeThinking: judge.thinking,
-      rulesRevision: initialRules.revision,
-      ...(mode === "on" && (initialRules.directory.length || initialRules.legacy.length)
-        ? { sessionRulesSection: formatSessionRules(initialRules.directory, initialRules.legacy) } : {}),
-      globalRules: "",
+      rules: "",
       ...(userRequest ? { userRequest } : {}),
       judgments: [],
       deliveredFindingKeys: new Set(),
       errored: false,
       feedbackEnabled: mode === "on",
       mode,
-      ...(rules ? { rules } : {}),
     };
     const current = run;
     if (current.feedbackEnabled && current.judgeModel !== "off") {
@@ -325,18 +219,18 @@ export default function (pi: ExtensionAPI) {
         } else ctx.ui.notify("外部评审次数/Token 预算须为非负整数；本轮外部评审已关闭。", "warning");
       } else ctx.ui.notify("外部评审阈值须为正整数；本轮外部评审已关闭。", "warning");
       const agentDir = resolve(getAgentDir());
+      const ruleConfig = loadRulesConfig(agentDir, resolve(ctx.cwd));
+      for (const issue of ruleConfig.issues) ctx.ui.notify(issue, "warning");
       // Use the actual loaded global context, not the full system prompt or project AGENTS.
-      current.globalRules = (event.systemPromptOptions.contextFiles ?? [])
+      const globalContext = (event.systemPromptOptions.contextFiles ?? [])
         .filter(f => dirname(resolve(f.path)) === agentDir && GLOBAL_CONTEXT_FILES.has(basename(f.path)))
         .map(f => f.content).join("\n\n");
-    }
-    if (current.feedbackEnabled) {
+      current.rules = formatRules(globalContext, ruleConfig);
       const reports = history(ctx);
-      if (current.judgeWindow) current.previousRunId = reports.filter(report =>
-        (report.judgePending && report.judgeRulesRevision === current.rulesRevision) ||
-        report.judgments?.some(review => review.rulesRevision === current.rulesRevision && review.status === "ok" && review.delivered === false && review.findings?.length)
+      current.previousRunId = reports.filter(report =>
+        (report.judgePending && report.judgePending > 0) ||
+        report.judgments?.some(review => review.status === "ok" && review.delivered === false && review.findings?.length)
       ).at(-1)?.judgeRunId;
-      current.pendingFeedback = formatFeedback(reports);
     }
   });
   pi.on("message_end", ({ message }) => {
@@ -344,30 +238,17 @@ export default function (pi: ExtensionAPI) {
     if (!current) return;
     if (message.role === "assistant") {
       current.observer.assistant(message);
-      // Do not collect text that could repeat active or revoked manual rules for the evaluator.
-      if (current.rulesRevision === undefined) current.judgeWindow?.assistant(message.content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n"));
+      current.judgeWindow?.assistant(message.content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n"));
     } else if (message.role === "user") current.observer.userMessage();
   });
 
   pi.on("context_with_system", (event, ctx) => {
     const current = run;
     if (!current || current.mode === "off") return;
-    if (current.mode === "observe") {
-      current.rules?.prepareContext();
-      return;
-    }
     current.noticeCandidates = undefined;
     current.noticeConfirmed = undefined;
-    const rules = sessionRules(ctx);
-    // Session rules stay frozen for the whole user run so the system prompt and its prefix cache remain stable.
     if (!current.judgeWindow) openJudgeWindow(current);
     const messages = [...event.messages];
-    const head = messages[0];
-    const rulesSection = current.sessionRulesSection;
-    const withRules = rulesSection !== undefined && head?.role === "system";
-    if (withRules) {
-      messages[0] = { ...head, sections: { ...head.sections, [SESSION_RULE_SECTION]: rulesSection } };
-    }
     // Progress reminders still require a trailing tool result. Ready reviews do not.
     let index = messages.length - 1;
     while (index >= 0 && messages[index].role !== "toolResult") {
@@ -375,17 +256,12 @@ export default function (pi: ExtensionAPI) {
       if (role === "user" || role === "assistant") { index = -1; break; }
     }
     const feedback: string[] = [];
-    const pendingFeedback = current.pendingFeedback;
-    if (pendingFeedback) feedback.push(pendingFeedback);
     const progress = current.observer.progress;
     if (index >= 0 && progress.reminderDue) {
-      feedback.push(`[${REMINDER}] ${progress.calls} top-level tool calls and ${progress.secondsSinceUpdate}s since the last visible progress (or task start). Give a brief factual update in the user's language now: confirmed findings, problems if any, and next step. Then continue authorized work. Do not ask for re-approval or stop solely for this reminder.`);
+      feedback.push(`[进度提醒] 已连续执行 ${progress.calls} 次顶层工具调用，距上次可见进度（或任务开始）约 ${progress.secondsSinceUpdate} 秒。立即用用户的语言简要说明实际进展、已确认发现、当前问题和下一步，然后继续当前任务，不要只回复进度就停下。`);
       progress.reminderSent();
     }
-    const hasInjectionTarget = index >= 0 || messages.at(-1)?.role === "user";
-    const ruleInjections = hasInjectionTarget ? current.rules?.prepareContext() ?? [] : [];
-    for (const injection of ruleInjections) feedback.push(injection.text);
-    const ready = current.judgments.filter(review => review.rulesRevision === rules.revision && review.status === "ok" && !review.delivered).sort((a, b) => a.operations - b.operations);
+    const ready = current.judgments.filter(review => review.status === "ok" && !review.delivered).sort((a, b) => a.operations - b.operations);
     const liveCorrections: LiveCorrection[] = [];
     const observedOperations = current.observer.actualOperations;
     for (const review of ready) {
@@ -418,16 +294,16 @@ export default function (pi: ExtensionAPI) {
     // A normally settled run may finish before its evaluator. Carry its undelivered
     // observations to the following user run, without reviving the previous task.
     if (current.previousRunId) {
-      const previous = history(ctx).find(report => report.judgeRunId === current.previousRunId);
+      const previous = history(ctx).find(record => record.judgeRunId === current.previousRunId);
       for (const review of previous?.judgments ?? []) {
-        if (review.rulesRevision !== rules.revision || review.status !== "ok" || review.delivered !== false) continue;
+        if (review.status !== "ok" || review.delivered !== false) continue;
         const text = formatJudgment(review, "history");
         if (!text) continue;
         feedback.push(text);
         pi.appendEntry(JUDGE_DELIVERY_ENTRY, { runId: current.previousRunId, operations: review.operations });
       }
     }
-    if (!feedback.length) return withRules ? { messages } : undefined;
+    if (!feedback.length) return undefined;
     const injected = `${FEEDBACK_PREFIX}\n\n${feedback.join("\n\n")}`;
     if (index >= 0) {
       const message = messages[index];
@@ -435,7 +311,7 @@ export default function (pi: ExtensionAPI) {
       messages[index] = { ...message, content: [...message.content, { type: "text", text: "\n\n" + injected }] };
     } else {
       const userIndex = messages.at(-1)?.role === "user" ? messages.length - 1 : -1;
-      if (userIndex < 0) return withRules ? { messages } : undefined;
+      if (userIndex < 0) return undefined;
       const message = messages[userIndex];
       if (message.role !== "user") return;
       const content = typeof message.content === "string"
@@ -443,7 +319,6 @@ export default function (pi: ExtensionAPI) {
         : message.content;
       messages[userIndex] = { ...message, content: [...content, { type: "text", text: "\n\n" + injected }] };
     }
-    if (pendingFeedback) current.pendingFeedback = undefined;
     if (liveCorrections.length) current.noticeCandidates = liveCorrections;
     return { messages };
   });
@@ -481,9 +356,8 @@ export default function (pi: ExtensionAPI) {
     if (!current) return;
     const before = current.observer.actualOperations;
     const signature = current.observer.toolEnd(event);
-    current.rules?.observe(current.observer.takeSignals());
     if (current.observer.actualOperations === before || !current.judgeWindow) return;
-    current.judgeWindow.tool(event.toolName, event.isError, current.observer.judgeChecks(), signature);
+    current.judgeWindow.tool(event.toolName, event.isError, signature);
     // Launch at the threshold, without making the tool or main agent wait.
     if (!current.judgeWindow.ready()) return;
     const inputs = current.judgeWindow.take();
@@ -502,50 +376,31 @@ export default function (pi: ExtensionAPI) {
     launchJudge(current, ctx, input);
   });
 
-  pi.on("agent_before_settle", async (event, ctx) => {
+  pi.on("agent_before_settle", (event) => {
     const current = run;
     if (!current) return;
     current.errored = event.outcome === "error";
-    current.rules?.observe(current.observer.takeSignals());
-    if (current.mode !== "on" || event.outcome !== "completed") return;
-    const gate = current.rules?.beforeSettle(event.outcome);
-    if (gate?.block && gate.message) {
-      return {
-        entries: [
-          ...(event.entries ?? []),
-          { type: "custom_message" as const, customType: "behavior-fix-gate", content: gate.message, display: false },
-        ],
-        continue: true,
-      };
-    }
   });
   pi.on("agent_settled", (event) => {
     const current = run;
     if (!current) return;
     if (current.judgeQueued) { current.judgeQueued = undefined; current.judgeSkippedBusy++; }
-    const report = current.observer.finish(event.aborted, current.errored);
+    const record = current.observer.finish(event.aborted, current.errored);
     if (event.aborted) current.controller.abort();
     if (current.judgments.length || current.pending) {
-      report.judgeRunId = current.id;
-      report.judgeRulesRevision = current.rulesRevision;
-      report.judgments = [...current.judgments].sort((a, b) => a.operations - b.operations);
-      report.judgePending = current.pending;
+      record.judgeRunId = current.id;
+      record.judgments = [...current.judgments].sort((a, b) => a.operations - b.operations);
+      record.judgePending = current.pending;
     }
     if (current.judgeThreshold !== undefined) {
-      report.metrics.judgeGuard = {
+      record.judgeGuard = {
         maxReviews: current.judgeMaxReviews ?? JUDGE_MAX_REVIEWS,
         tokenBudget: current.judgeTokenBudget ?? JUDGE_TOKEN_BUDGET,
         skippedBusy: current.judgeSkippedBusy,
         skippedBudget: current.judgeSkippedBudget,
       };
     }
-    if (current.mode !== "off" && current.rules) {
-      current.rules.observe(current.observer.takeSignals());
-      if (current.rules.hasActivity() || current.judgeLaunched > 0) pi.appendEntry(RUN_RECORD_ENTRY, current.rules.serialize({
-        ...(current.mode === "on" ? { judge: { calls: current.judgeLaunched, tokens: current.judgeTokens, ...(current.judgeCostUsd > 0 ? { costUsd: current.judgeCostUsd } : {}) } } : {}),
-      }));
-    }
-    pi.appendEntry(REPORT_ENTRY, report);
+    pi.appendEntry(REVIEW_ENTRY, record);
     run = undefined;
     extensionInput = false;
   });
@@ -557,8 +412,6 @@ export default function (pi: ExtensionAPI) {
     backgroundRuns.clear();
     run = undefined;
     extensionInput = false;
-    ruleState = undefined;
-    listedRules = undefined;
   }
   pi.on("session_start", resetObservation);
   pi.on("session_tree", resetObservation);
@@ -604,25 +457,51 @@ export default function (pi: ExtensionAPI) {
     return choices.find(choice => choice.label === selected)?.value;
   }
 
+  function formatStatus(ctx: ExtensionContext) {
+    const review = judgeSettings();
+    const mode = behaviorMode(ctx);
+    const records = history(ctx);
+    const rules = loadRulesConfig(resolve(getAgentDir()), resolve(ctx.cwd));
+    const lines = [
+      `行为纠正反馈：${mode === "on" ? "开启" : "关闭"}`,
+      `外部评审：${review.model}（thinking：${review.thinking}）`,
+      `规则文件：全局 ${rules.global ? "已配置" : "未配置"}（${rules.paths.global}）；项目 ${rules.project ? "已配置" : "未配置"}（${rules.paths.project}）`,
+    ];
+    const record = records.at(-1);
+    if (!record) return [...lines, "尚无会话评审记录。"].join("\n");
+    lines.push(`最近一轮：${record.outcome}；操作 ${record.operations}（尝试 ${record.metrics.attempted}，错误 ${record.metrics.errors}，可见进度更新 ${record.metrics.visibleUpdates}）`);
+    const judgments = record.judgments ?? [];
+    if (!judgments.length) lines.push(record.judgePending ? `外部评审进行中：${record.judgePending}` : "外部评审：无结果（未到评审窗口或已关闭）");
+    for (const review of judgments) {
+      const result = review.status === "ok"
+        ? `评分 ${review.score ?? "null"}${review.reason ? `：${review.reason}` : ""}`
+        : `未返回有效结果（${review.status}）`;
+      lines.push(`- 第 ${review.operations} 次操作后评审：${result}${review.delivered ? "" : "（未投递）"}`);
+      for (const finding of review.findings ?? []) lines.push(`  · ${finding.rule}`);
+    }
+    if (record.judgePending) lines.push(`外部评审进行中：${record.judgePending}`);
+    return lines.join("\n");
+  }
+
   pi.registerCommand("b-fix", {
-    description: "Show behavior-fix status, select review model, toggle feedback, or manage rules",
+    description: "Show behavior-fix status, select review model, or toggle feedback",
     handler: async (args, ctx) => {
       const input = args.trim();
       const match = /^(\S+)(?:\s+([\s\S]*))?$/.exec(input);
       const action = match?.[1]?.toLowerCase() ?? "";
       const value = match?.[2]?.trim() ?? "";
-      const usage = "用法：/b-fix [status | list | add <规则> | remove <序号或 ID> | reload | model | on | off]";
+      const usage = "用法：/b-fix [status | model | on | off]";
       if (action === "on" || action === "off") {
         if (value) {
           ctx.ui.notify(usage, "warning");
           return;
         }
         if (!ctx.isIdle()) {
-          ctx.ui.notify("本轮执行结束后再切换评分反馈。", "warning");
+          ctx.ui.notify("本轮执行结束后再切换行为纠正反馈。", "warning");
           return;
         }
         pi.appendEntry(SETTING_ENTRY, action === "on");
-        ctx.ui.notify(action === "on" ? "评分反馈、实时进度提醒和外部评审已开启（下次用户消息生效；评审可独立关闭）" : "评分反馈、实时进度提醒和外部评审已关闭，继续记录确定性评分。", "info");
+        ctx.ui.notify(action === "on" ? "行为纠正反馈、实时进度提醒和外部评审已开启（下次用户消息生效；评审可独立关闭）" : "行为纠正反馈、实时进度提醒和外部评审已关闭。", "info");
         return;
       }
       if (action === "model") {
@@ -651,84 +530,11 @@ export default function (pi: ExtensionAPI) {
         }
         return;
       }
-      if (action === "list") {
-        if (value) {
-          ctx.ui.notify(usage, "warning");
-          return;
-        }
-        const rules = refreshDirectory(ctx);
-        listedRules = { cwd: ctx.cwd, revision: rules.directoryRevision, ids: rules.directory.map(rule => rule.id) };
-        const list = rules.directory.map((rule, index) => `${index + 1}. ${rule.text}`).join("\n");
-        const legacy = rules.legacy.map(rule => `- ${rule.id}：${rule.text}`).join("\n");
-        ctx.ui.notify([
-          `目录规则：${resolve(ctx.cwd, DIRECTORY_RULE_FILE)}`,
-          list || "没有已确认的目录规则。",
-          ...(legacy ? ["旧会话规则（仅当前分支，未迁入目录）：", legacy] : []),
-          ...(directoryState?.notice ? [directoryState.notice] : []),
-          usage,
-        ].join("\n"), "info");
-        return;
-      }
-      if (action === "add" || action === "remove" || action === "reload") {
-        const rules = refreshDirectory(ctx);
-        try {
-          if (action === "reload" && !value) {
-            const snapshot = directoryStore.update(ctx.cwd);
-            setDirectory(ctx, snapshot);
-            ctx.ui.notify(`已载入 ${snapshot.rules.length} 条目录规则；同目录会话从下一次用户任务采用。`, "info");
-          } else if (action === "add") {
-            if (!validRuleText(value)) throw new Error(`规则须为不含控制字符的单行文本（1–${SESSION_RULE_TEXT_LIMIT} 字符）。`);
-            const snapshot = directoryStore.update(ctx.cwd, { operation: "add", text: value });
-            setDirectory(ctx, snapshot);
-            const position = snapshot.rules.findIndex(rule => rule.text === value) + 1;
-            ctx.ui.notify(`目录规则已保存为第 ${position} 条。${feedbackEnabled(ctx) ? "从下一次用户任务起适用，不中断正在执行的操作。" : "本会话反馈已关闭。"}`, "info");
-          } else if (action === "remove" && value) {
-            const after = "从下一次用户任务起不再注入该规则，不会撤回已经发出的请求。";
-            if (/^\d+$/.test(value)) {
-              const view = listedRules;
-              if (!view?.revision || view.cwd !== ctx.cwd || view.revision !== rules.directoryRevision) {
-                throw new Error("目录规则列表尚未查看或已经变化；先运行 /b-fix list 再按显示的序号撤销。");
-              }
-              const position = Number(value);
-              const id = view.ids[position - 1];
-              if (!id) throw new Error("没有这个目录规则序号；用 /b-fix list 查看。");
-              setDirectory(ctx, directoryStore.update(ctx.cwd, { operation: "drop", id, expectedRevision: view.revision }));
-              ctx.ui.notify(`已撤销目录规则第 ${position} 条；${after}`, "info");
-            } else {
-              const id = value.toLowerCase();
-              if (rules.directory.some(rule => rule.id === id)) {
-                setDirectory(ctx, directoryStore.update(ctx.cwd, { operation: "drop", id }));
-                ctx.ui.notify(`已撤销目录规则；${after}`, "info");
-              } else if (rules.legacy.some(rule => rule.id === id)) {
-                changeSessionRule(ctx, { operation: "drop", revision: randomUUID(), id });
-                ctx.ui.notify(`已撤销旧会话规则 ${id}；${after}`, "info");
-              } else {
-                throw new Error("没有找到此有效规则；用 /b-fix list 查看。");
-              }
-            }
-          } else {
-            ctx.ui.notify(usage, "warning");
-          }
-        } catch (error) {
-          ctx.ui.notify(error instanceof Error ? error.message : "保存或加载目录规则失败。", "warning");
-        }
-        return;
-      }
       if (action && !(action === "status" && !value)) {
         ctx.ui.notify(usage, "warning");
         return;
       }
-      const review = judgeSettings();
-      const mode = behaviorMode(ctx);
-      let lastRecord: RunRecord | undefined;
-      for (const entry of [...ctx.sessionManager.getBranch()].reverse()) {
-        if (entry.type === "custom" && entry.customType === RUN_RECORD_ENTRY) {
-          const data = entry.data as RunRecord | undefined;
-          if (data?.version === 1 && Array.isArray(data.rules)) lastRecord = data;
-          break;
-        }
-      }
-      ctx.ui.notify(`行为模式：${mode}\n反馈：${mode === "on" ? "on" : "off"}\n外部评审：${review.model}（thinking：${review.thinking}）\n${formatRuleStatus(lastRecord)}\n${formatReport(history(ctx))}`, "info");
+      ctx.ui.notify(formatStatus(ctx), "info");
     },
   });
 }
