@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { basename, dirname, resolve } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { confirmationsInPayload, formatCorrectionNotice, type LiveCorrection } from "./correction-notice.ts";
+import { Box, Text } from "@earendil-works/pi-tui";
+import { confirmationsInPayload, formatCorrectionNotice, NOTICE_ENTRY, type CorrectionNoticeData, type LiveCorrection } from "./correction-notice.ts";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import {
   evaluate, findingKey, formatJudgment, judgeUserRequest, JudgeWindow, sameIdentity,
@@ -54,6 +55,16 @@ export default function (pi: ExtensionAPI) {
   pi.registerFlag("behavior-judge-after", { type: "string", default: String(JUDGE_AFTER), description: "Actual operations per external evaluation (positive integer)" });
   pi.registerFlag("behavior-judge-max-reviews", { type: "string", default: String(JUDGE_MAX_REVIEWS), description: "Maximum external evaluations per user run; 0 = unlimited" });
   pi.registerFlag("behavior-judge-token-budget", { type: "string", default: String(JUDGE_TOKEN_BUDGET), description: "Cumulative external-evaluator Token budget per user run; 0 = unlimited" });
+  pi.registerEntryRenderer(NOTICE_ENTRY, (entry, _options, theme) => {
+    const data = entry.data as Partial<CorrectionNoticeData> | undefined;
+    if (data?.version !== 1 || typeof data.text !== "string" || !data.text) return undefined;
+    const [title, ...details] = data.text.split("\n");
+    const box = new Box(1, 1, (text) => theme.bg("customMessageBg", text));
+    box.addChild(new Text(theme.bold(theme.fg("warning", title)), 0, 0));
+    const body = details.join("\n");
+    if (body) box.addChild(new Text(body, 0, 0));
+    return box;
+  });
   const judgeConfigStore = new JudgeConfigStore(getAgentDir());
   let run: RunSession | undefined;
   let extensionInput = false;
@@ -345,7 +356,7 @@ export default function (pi: ExtensionAPI) {
     if (ctx.mode !== "tui" || !ctx.hasUI) return;
     try {
       const notice = formatCorrectionNotice(confirmed);
-      if (notice) ctx.ui.notify(notice, "info");
+      if (notice) pi.appendEntry(NOTICE_ENTRY, { version: 1, text: notice } satisfies CorrectionNoticeData);
     } catch {
       // A display failure must not affect the assistant or repeat the notice.
     }

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import register from "../src/index.ts";
 import { JUDGE_DELIVERY_ENTRY, JUDGE_ENTRY, REVIEW_ENTRY, SETTING_ENTRY, type ReviewRecord } from "../src/judge.ts";
+import { NOTICE_ENTRY } from "../src/correction-notice.ts";
 
 const roots: string[] = [];
 const priorAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -54,6 +55,7 @@ function harness(opts: HarnessOptions = {}) {
   const notices: string[] = [];
   const requests: { model: any; context: any; options: any }[] = [];
   const flagsRegistered = new Map<string, any>();
+  const entryRenderers = new Map<string, (entry: any, options: any, theme: any) => any>();
   const responses: StreamReply[] = [];
   let command: ((args: string, ctx: any) => Promise<void>) | undefined;
   let thinking = "max";
@@ -111,6 +113,7 @@ function harness(opts: HarnessOptions = {}) {
     getThinkingLevel: () => thinking,
     on: (event: string, fn: (args: any, ctx: any) => any) => { handlers.set(event, fn); },
     appendEntry: (customType: string, data: any) => entries.push({ type: "custom", customType, data }),
+    registerEntryRenderer: (customType: string, renderer: any) => { entryRenderers.set(customType, renderer); },
     registerCommand: (name: string, def: any) => { assert.equal(name, "b-fix"); command = def.handler; },
   } as unknown as ExtensionAPI);
   const fire = (event: string, data: any = {}) => {
@@ -166,7 +169,7 @@ function harness(opts: HarnessOptions = {}) {
     settle();
   };
   return {
-    ws, entries, notices, requests, flagsRegistered, selectCalls, ctx,
+    ws, entries, notices, requests, flagsRegistered, entryRenderers, selectCalls, ctx,
     fire, start, call, toolStart, toolEnd, assistant, context, original, userRequest, flush, settle, work,
     thinking: (value: string) => { thinking = value; },
     idle: (value: boolean) => { idle = value; },
@@ -357,7 +360,7 @@ test("transport errors retry once and then return error", async () => {
   assert.equal(judgment?.attempts, 2);
 });
 
-test("TUI correction notice shows compact issue list after payload confirmation", async () => {
+test("TUI correction notice becomes a rendered transcript entry after payload confirmation", async () => {
   const h = harness({ judgeModel: "same", judgeAfter: "1" });
   h.start("task");
   h.call();
@@ -366,7 +369,15 @@ test("TUI correction notice shows compact issue list after payload confirmation"
   assert.ok(result);
   h.fire("before_provider_request", { payload: { messages: result.messages } });
   h.fire("message_start", { message: { role: "assistant", stopReason: "stop" } });
-  assert.ok(h.notices.at(-1));
+  const notice = h.entries.at(-1)!;
+  assert.equal(notice.customType, NOTICE_ENTRY);
+  assert.match((notice.data as { text: string }).text, /已向模型发送行为反馈[\s\S]*进度/);
+  const renderer = h.entryRenderers.get(NOTICE_ENTRY);
+  assert.ok(renderer);
+  const theme = { fg: (_color: string, text: string) => text, bg: (_color: string, text: string) => text, bold: (text: string) => text };
+  const rendered = renderer(notice, { expanded: false }, theme).render(100).join("\n");
+  assert.match(rendered, /已向模型发送行为反馈/);
+  assert.match(rendered, /汇报进度/);
 });
 
 test("late judge result is delivered on the next user run and only once", async () => {

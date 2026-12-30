@@ -1,6 +1,8 @@
 import { findingKey, type Judgment } from "./judge.ts";
 
 export type LiveCorrection = { prompt: string; review: Judgment; observedOperations: number };
+export const NOTICE_ENTRY = "pi-behavior-fix/notice-v1";
+export type CorrectionNoticeData = { version: 1; text: string };
 
 const MAX_FINDINGS = 3;
 const ISSUE_LIMIT = 80;
